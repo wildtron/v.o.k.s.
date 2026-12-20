@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A small floating button. Click it, type a question, press Enter: a fresh, small Claude
+"""A Spotlight-style box (Mod+/). Type a question, press Enter: a fresh, small Claude
 looks at a screenshot of the screen, answers in a line or two, and circles things with ink.py.
 
-  bubble.py [--output DP-4]   start it (niri starts it at login)
+  bubble.py [--output DP-4]   run it hidden in the background (niri starts it at login)
   bubble.py --toggle          open/close it (niri: Mod+/); starts it if it is not running
 """
 import base64, json, os, signal, subprocess, sys, tempfile, threading
@@ -71,11 +71,8 @@ def run(output, start_open=False):
         w = ptr(win)
         ls.gtk_layer_init_for_window(w)
         ls.gtk_layer_set_layer(w, 3)               # OVERLAY
-        ls.gtk_layer_set_anchor(w, 1, True)        # RIGHT
-        ls.gtk_layer_set_anchor(w, 3, True)        # BOTTOM
-        ls.gtk_layer_set_margin(w, 1, 24)
-        ls.gtk_layer_set_margin(w, 3, 90)
-        ls.gtk_layer_set_keyboard_mode(w, 2)       # ON_DEMAND: typing works once you click the box
+        ls.gtk_layer_set_anchor(w, 2, True)        # TOP, centered left-right: like Spotlight
+        ls.gtk_layer_set_margin(w, 2, 260)
         mons = Gdk.Display.get_default().get_monitors()
         for i in range(mons.get_n_items()):
             if mons.get_item(i).get_connector() == output:
@@ -83,44 +80,45 @@ def run(output, start_open=False):
         css = Gtk.CssProvider()
         css.load_from_data(b"""
             window { background: transparent; }
-            .panel { background: rgba(20,24,32,.94); border-radius: 18px; padding: 10px; }
-            .reply { color: #fff; font-size: 15px; }
-            entry { font-size: 16px; min-width: 380px; }
-            .fab { border-radius: 30px; min-width: 60px; min-height: 60px; font-size: 26px;
-                   background: #ff2050; color: white; }""")
+            .panel { background: rgba(28,30,38,.96); border-radius: 22px; padding: 14px 18px;
+                     border: 1px solid rgba(255,255,255,.12); box-shadow: 0 12px 40px rgba(0,0,0,.5); margin: 30px; }
+            .panel entry { font-size: 26px; min-width: 720px; min-height: 52px; background: transparent;
+                           border: none; box-shadow: none; color: #fff; }
+            .reply { color: #e8e8ee; font-size: 18px; margin: 6px 4px 2px; }""")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 800)
 
-        entry = Gtk.Entry(placeholder_text="Ask about your screen, Enter to send")
-        reply = Gtk.Label(wrap=True, xalign=0, max_width_chars=48, visible=False)
+        entry = Gtk.Entry(placeholder_text="Ask about your screen…")
+        entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
+        reply = Gtk.Label(wrap=True, xalign=0, max_width_chars=60, visible=False)
         reply.add_css_class("reply")
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         panel.add_css_class("panel")
         panel.append(entry); panel.append(reply)
-        rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT, transition_duration=250)
+        rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=150)
         rev.set_child(panel)
-        fab = Gtk.Button(label="?")
-        fab.add_css_class("fab")
-        row = Gtk.Box(spacing=10, valign=Gtk.Align.END)
-        row.append(rev); row.append(fab)
-        win.set_child(row)
+        win.set_child(rev)
 
-        def toggle(*_):
-            opening = not rev.get_reveal_child()
+        def set_open(opening):
             rev.set_reveal_child(opening)
-            fab.set_label("×" if opening else "?")
-            ls.gtk_layer_set_keyboard_mode(w, 1 if opening else 2)   # EXCLUSIVE while open: type right away
+            ls.gtk_layer_set_keyboard_mode(w, 1 if opening else 0)   # EXCLUSIVE while open, NONE when hidden
+            win.set_visible(opening)
             if opening:
                 entry.grab_focus()
+
+        def toggle(*_):
+            set_open(not win.get_visible())
             return True
 
         def show(text):
-            reply.set_text(text); reply.set_visible(True); entry.set_sensitive(True); entry.grab_focus()
+            reply.set_text(text); reply.set_visible(True)
+            entry.set_sensitive(True); set_open(True)
 
         def send(*_):
             q = entry.get_text().strip()
             if not q:
                 return
-            entry.set_text(""); entry.set_sensitive(False); show("Looking…"); entry.set_sensitive(False)
+            entry.set_text(""); entry.set_sensitive(False)
+            set_open(False)                      # out of the way, so the screenshot shows what's behind it
 
             def work():
                 try:
@@ -129,17 +127,20 @@ def run(output, start_open=False):
                     if shapes:
                         subprocess.Popen([sys.executable, os.path.join(HERE, "ink.py"), "--output", output,
                                           "--secs", "40", *shapes])
-                except Exception as e:   # show it in the bubble; never crash the button
+                except Exception as e:   # show it in the box; never crash
                     text = f"Sorry, that failed: {e}"
-                GLib.idle_add(show, text)
-            threading.Thread(target=work, daemon=True).start()
+                GLib.idle_add(show, f"{q}\n→ {text}")
+            GLib.timeout_add(150, lambda: threading.Thread(target=work, daemon=True).start() and False)
 
-        fab.connect("clicked", toggle)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, toggle)   # --toggle / Mod+/
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda c, kv, kc, st: kv == Gdk.KEY_Escape and (set_open(False) or True))
+        win.add_controller(keys)
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, toggle)   # --toggle / Mod+/
         entry.connect("activate", send)
         win.present()
-        if start_open:
-            toggle()
+        set_open(start_open)
 
     app.connect("activate", activate)
     app.run([])
