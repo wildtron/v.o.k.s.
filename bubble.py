@@ -2,7 +2,8 @@
 """A Spotlight-style box (Mod+/). Ask anything, press Enter: a fresh, small Claude answers,
 looking at a screenshot when the question is about the screen, and circles things with ink.py.
 
-  bubble.py [--output DP-4]   run it hidden in the background (niri starts it at login)
+  bubble.py [--output DP-4]   run it hidden in the background (niri starts it at login);
+                              without --output it opens on the screen you are working on
   bubble.py --toggle          open/close it (niri: Mod+/); starts it if it is not running
 """
 import base64, json, os, signal, subprocess, sys, tempfile, threading
@@ -60,6 +61,14 @@ def ask(question, history, output):
     return o["reply"], [x for x in (scale_shape(s, k) for s in o["shapes"]) if x]
 
 
+def focused_output():
+    try:
+        return json.loads(subprocess.run(["niri", "msg", "-j", "focused-output"],
+                                         capture_output=True, text=True, timeout=2).stdout)["name"]
+    except Exception:
+        return None
+
+
 def run(output, start_open=False):
     import gi
     gi.require_version("Gtk", "4.0")
@@ -75,10 +84,16 @@ def run(output, start_open=False):
         ls.gtk_layer_set_layer(w, 3)               # OVERLAY
         ls.gtk_layer_set_anchor(w, 2, True)        # TOP, centered left-right: like Spotlight
         ls.gtk_layer_set_margin(w, 2, 260)
-        mons = Gdk.Display.get_default().get_monitors()
-        for i in range(mons.get_n_items()):
-            if mons.get_item(i).get_connector() == output:
-                ls.gtk_layer_set_monitor(w, ptr(mons.get_item(i)))
+        screen = {"out": None}
+
+        def use_screen(name):
+            """Put the box on that screen; it is hidden whenever this runs, so it just moves."""
+            mons = Gdk.Display.get_default().get_monitors()
+            for i in range(mons.get_n_items()):
+                if mons.get_item(i).get_connector() == name:
+                    ls.gtk_layer_set_monitor(w, ptr(mons.get_item(i)))
+                    screen["out"] = name
+        use_screen(output or focused_output() or "DP-4")
         css = Gtk.CssProvider()
         css.load_from_data(b"""
             window { background: transparent; }
@@ -108,6 +123,8 @@ def run(output, start_open=False):
                 entry.grab_focus()
 
         def toggle(*_):
+            if not win.get_visible() and not output:
+                use_screen(focused_output() or screen["out"])
             set_open(not win.get_visible())
             return True
 
@@ -124,10 +141,10 @@ def run(output, start_open=False):
 
             def work():
                 try:
-                    text, shapes = ask(q, history, output)
+                    text, shapes = ask(q, history, screen["out"])
                     history.append((q, text))
                     if shapes:
-                        subprocess.Popen([sys.executable, os.path.join(HERE, "ink.py"), "--output", output,
+                        subprocess.Popen([sys.executable, os.path.join(HERE, "ink.py"), "--output", screen["out"],
                                           "--secs", "40", *shapes])
                 except Exception as e:   # show it in the box; never crash
                     text = f"Sorry, that failed: {e}"
@@ -165,7 +182,7 @@ if __name__ == "__main__":
                 os.kill(pid, signal.SIGUSR1); sys.exit()
         except (OSError, ValueError):
             pass                                          # not running: start it, already open
-    output = sys.argv[sys.argv.index("--output") + 1] if "--output" in sys.argv else "DP-4"
+    output = sys.argv[sys.argv.index("--output") + 1] if "--output" in sys.argv else None
     if LIB not in os.environ.get("LD_PRELOAD", ""):      # must load before libwayland-client
         os.environ["LD_PRELOAD"] = LIB
         os.execv(sys.executable, [sys.executable] + sys.argv)
