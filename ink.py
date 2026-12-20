@@ -10,6 +10,7 @@ import ctypes, math, os, sys
 LIB = "/usr/lib64/libgtk4-layer-shell.so"
 COLORS = [(1, .13, .31), (0, .88, .38), (1, .9, 0), (.2, .7, 1)]
 ARITY = {"circle": 3, "box": 4, "arrow": 4, "text": 2}
+CLOSE = (1200, 170, 160, 56)   # x, y, w, h of the clickable "close" button; the only spot that takes clicks
 
 
 def parse(arg):
@@ -23,12 +24,20 @@ def parse(arg):
     return kind, vals, label
 
 
+def draw_close(cr):
+    x, y, w, h = CLOSE
+    cr.set_source_rgba(.85, .1, .2, .9); cr.rectangle(x, y, w, h); cr.fill()
+    cr.set_source_rgb(1, 1, 1); cr.select_font_face("Sans", 0, 1); cr.set_font_size(30)
+    cr.move_to(x + 18, y + 39); cr.show_text("X  close"); cr.new_path()
+
+
 def draw_shapes(cr, shapes):
+    draw_close(cr)
     cr.set_line_width(8)
     cr.select_font_face("Sans", 0, 1)
     cr.set_font_size(40)
     for i, (kind, v, label) in enumerate(shapes):
-        cr.set_source_rgb(*COLORS[i % len(COLORS)])
+        cr.new_path(); cr.set_source_rgb(*COLORS[i % len(COLORS)])
         if kind == "circle":
             x, y, r = v
             cr.arc(x, y, r, 0, 2 * math.pi); cr.stroke()
@@ -54,6 +63,21 @@ def draw_shapes(cr, shapes):
             cr.rectangle(lx - 8, ly - ext.height - 8, ext.width + 16, ext.height + 16); cr.fill()
             cr.set_source_rgb(*COLORS[i % len(COLORS)])
             cr.move_to(lx, ly); cr.show_text(label)
+
+
+PIDFILE = f"/run/user/{os.getuid()}/screen-ink.pid"
+
+
+def replace_previous():
+    """A new drawing replaces the old one, so none linger. Only kills the pid we recorded, if it is still ink.py."""
+    import signal
+    try:
+        pid = int(open(PIDFILE).read())
+        if pid != os.getpid() and "ink.py" in open(f"/proc/{pid}/cmdline").read():
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    open(PIDFILE, "w").write(str(os.getpid()))
 
 
 def ptr(obj):
@@ -91,7 +115,11 @@ def run(output, secs, shapes):
         area.set_draw_func(lambda a, cr, w_, h_: draw_shapes(cr, shapes))
         win.set_child(area)
         win.present()
-        win.get_surface().set_input_region(cairo.Region())   # click-through
+        x, y, w_, h_ = CLOSE
+        win.get_surface().set_input_region(cairo.Region(cairo.RectangleInt(x, y, w_, h_)))   # click-through except the button
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: app.quit())
+        area.add_controller(click)
         GLib.timeout_add_seconds(secs, app.quit)
 
     app.connect("activate", activate)
@@ -110,6 +138,7 @@ def main(argv):
     if LIB not in os.environ.get("LD_PRELOAD", ""):     # must load before libwayland-client
         os.environ["LD_PRELOAD"] = LIB
         os.execv(sys.executable, [sys.executable] + sys.argv)
+    replace_previous()
     run(output, secs, shapes)
 
 
