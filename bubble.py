@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A Spotlight-style box (Mod+/). Type a question, press Enter: a fresh, small Claude
-looks at a screenshot of the screen, answers in a line or two, and circles things with ink.py.
+"""A Spotlight-style box (Mod+/). Ask anything, press Enter: a fresh, small Claude answers,
+looking at a screenshot when the question is about the screen, and circles things with ink.py.
 
   bubble.py [--output DP-4]   run it hidden in the background (niri starts it at login)
   bubble.py --toggle          open/close it (niri: Mod+/); starts it if it is not running
@@ -15,9 +15,11 @@ MODEL = "sonnet"        # fewer tokens than this session: short prompt, no tools
 SHOT_W = 960            # screenshot width sent; 960 keeps pointing accurate at ~700 image tokens
 PIDFILE = f"/run/user/{os.getuid()}/screen-ink-bubble.pid"
 HISTORY = 3             # past questions/answers sent along, as text, for follow-ups
-PROMPT = f"""You help a Blender beginner. You get a {SHOT_W}px-wide screenshot of their screen.
-Answer in at most 2 short, plain sentences. Point at what they need with shapes in screenshot pixels:
-circle:X,Y,R:label | box:X1,Y1,X2,Y2:label | arrow:X1,Y1,X2,Y2:label. Labels: 2-5 words. Point, don't describe."""
+PROMPT = f"""You are a helpful assistant answering any question, on any topic. You also get a {SHOT_W}px-wide
+screenshot of the user's screen: use it only when the question is about something on screen.
+Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.
+When pointing helps, add shapes in screenshot pixels: circle:X,Y,R:label | box:X1,Y1,X2,Y2:label |
+arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."""
 SCHEMA = json.dumps({"type": "object", "required": ["reply", "shapes"], "properties": {
     "reply": {"type": "string"}, "shapes": {"type": "array", "items": {"type": "string"}}}})
 
@@ -87,7 +89,7 @@ def run(output, start_open=False):
             .reply { color: #e8e8ee; font-size: 18px; margin: 6px 4px 2px; }""")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 800)
 
-        entry = Gtk.Entry(placeholder_text="Ask about your screen…")
+        entry = Gtk.Entry(placeholder_text="Ask anything…")
         entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         reply = Gtk.Label(wrap=True, xalign=0, max_width_chars=60, visible=False)
         reply.add_css_class("reply")
