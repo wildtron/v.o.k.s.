@@ -85,6 +85,8 @@ window { background: transparent; }
 .panel entry { font-size: 26px; min-height: 52px; background: transparent; border: none;
                box-shadow: none; outline: none; color: #fff; }
 .think { color: #d8d8e0; font-size: 20px; min-height: 52px; animation: pulse 1.4s ease-in-out infinite; }
+.gear { color: #d8d8e0; -gtk-icon-size: 22px; animation: spin 1.6s linear infinite; }
+@keyframes spin { from { -gtk-icon-transform: rotate(0deg); } to { -gtk-icon-transform: rotate(360deg); } }
 @keyframes pulse { 0% { opacity: .35; } 50% { opacity: 1; } 100% { opacity: .35; } }
 .reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
 """
@@ -123,8 +125,12 @@ def run(output, start_open=False):
 
         entry = Gtk.Entry(placeholder_text="Ask anything…", hexpand=True)
         entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
-        think = Gtk.Label(label="Thinking…")
-        think.add_css_class("think")
+        gear = Gtk.Image(icon_name="emblem-system-symbolic")   # spins while it waits
+        gear.add_css_class("gear")
+        label = Gtk.Label(label="Thinking…")
+        label.add_css_class("think")
+        think = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        think.append(gear); think.append(label)
         stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=220,
                           interpolate_size=True, hhomogeneous=False)
         stack.add_named(entry, "ask"); stack.add_named(think, "think")
