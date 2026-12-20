@@ -50,7 +50,8 @@ def ask(question, history, png):
                                      "data": base64.b64encode(jpg).decode()}},
         {"type": "text", "text": past + question}]}}
     out = subprocess.run(
-        ["claude", "-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
+        ["claude", "--as", "personal",   # personal profile only, never work
+         "-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
          "--output-format", "stream-json", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
          "--no-session-persistence", "--disable-slash-commands", "--system-prompt", PROMPT,
          "--json-schema", SCHEMA],
@@ -74,8 +75,8 @@ def focused_output():
 
 CSS = b"""
 window { background: transparent; }
-.panel { background: rgba(28,30,38,.96); border-radius: 26px; padding: 12px 18px; margin: 30px;
-         border: 1px solid rgba(255,255,255,.12); box-shadow: 0 14px 44px rgba(0,0,0,.5);
+.panel { background: rgba(28,30,38,.96); border-radius: 26px; padding: 12px 18px; margin: 70px;   /* room for the whole shadow: margin > offset + blur */
+         border: 1px solid rgba(255,255,255,.12); box-shadow: 0 10px 36px rgba(0,0,0,.38);
          min-width: 760px; opacity: 1;
          transition: min-width 420ms cubic-bezier(.2,.9,.25,1.12), border-radius 420ms ease,
                      padding 420ms ease, opacity 200ms ease-out; }
@@ -105,7 +106,7 @@ def run(output, start_open=False):
         ls.gtk_layer_init_for_window(w)
         ls.gtk_layer_set_layer(w, 3)               # OVERLAY
         ls.gtk_layer_set_anchor(w, 2, True)        # TOP, centered left-right: like Spotlight
-        ls.gtk_layer_set_margin(w, 2, 260)
+        ls.gtk_layer_set_margin(w, 2, 220)   # 260 minus the extra 40px of CSS margin
         css = Gtk.CssProvider()
         css.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 800)
