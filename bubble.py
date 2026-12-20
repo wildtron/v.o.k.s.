@@ -2,9 +2,10 @@
 """A small floating button. Click it, type a question, press Enter: a fresh, small Claude
 looks at a screenshot of the screen, answers in a line or two, and circles things with ink.py.
 
-  bubble.py [--output DP-4]
+  bubble.py [--output DP-4]   start it (niri starts it at login)
+  bubble.py --toggle          open/close it (niri: Mod+/); starts it if it is not running
 """
-import base64, json, os, subprocess, sys, tempfile, threading
+import base64, json, os, signal, subprocess, sys, tempfile, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -12,6 +13,7 @@ from ink import LIB, parse, ptr  # noqa: E402
 
 MODEL = "sonnet"        # fewer tokens than this session: short prompt, no tools, one small screenshot
 SHOT_W = 960            # screenshot width sent; 960 keeps pointing accurate at ~700 image tokens
+PIDFILE = f"/run/user/{os.getuid()}/screen-ink-bubble.pid"
 HISTORY = 3             # past questions/answers sent along, as text, for follow-ups
 PROMPT = f"""You help a Blender beginner. You get a {SHOT_W}px-wide screenshot of their screen.
 Answer in at most 2 short, plain sentences. Point at what they need with shapes in screenshot pixels:
@@ -56,7 +58,7 @@ def ask(question, history, output):
     return o["reply"], [x for x in (scale_shape(s, k) for s in o["shapes"]) if x]
 
 
-def run(output):
+def run(output, start_open=False):
     import gi
     gi.require_version("Gtk", "4.0")
     from gi.repository import Gtk, Gdk, GLib
@@ -103,10 +105,13 @@ def run(output):
         win.set_child(row)
 
         def toggle(*_):
-            rev.set_reveal_child(not rev.get_reveal_child())
-            fab.set_label("×" if rev.get_reveal_child() else "?")
-            if rev.get_reveal_child():
+            opening = not rev.get_reveal_child()
+            rev.set_reveal_child(opening)
+            fab.set_label("×" if opening else "?")
+            ls.gtk_layer_set_keyboard_mode(w, 1 if opening else 2)   # EXCLUSIVE while open: type right away
+            if opening:
                 entry.grab_focus()
+            return True
 
         def show(text):
             reply.set_text(text); reply.set_visible(True); entry.set_sensitive(True); entry.grab_focus()
@@ -130,8 +135,11 @@ def run(output):
             threading.Thread(target=work, daemon=True).start()
 
         fab.connect("clicked", toggle)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, toggle)   # --toggle / Mod+/
         entry.connect("activate", send)
         win.present()
+        if start_open:
+            toggle()
 
     app.connect("activate", activate)
     app.run([])
@@ -147,8 +155,16 @@ def check():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
         check(); sys.exit()
+    if "--toggle" in sys.argv:
+        try:
+            pid = int(open(PIDFILE).read())
+            if "bubble.py" in open(f"/proc/{pid}/cmdline").read():   # never signal a reused pid
+                os.kill(pid, signal.SIGUSR1); sys.exit()
+        except (OSError, ValueError):
+            pass                                          # not running: start it, already open
     output = sys.argv[sys.argv.index("--output") + 1] if "--output" in sys.argv else "DP-4"
     if LIB not in os.environ.get("LD_PRELOAD", ""):      # must load before libwayland-client
         os.environ["LD_PRELOAD"] = LIB
         os.execv(sys.executable, [sys.executable] + sys.argv)
-    run(output)
+    open(PIDFILE, "w").write(str(os.getpid()))
+    run(output, start_open="--toggle" in sys.argv)
