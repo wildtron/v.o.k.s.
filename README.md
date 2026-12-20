@@ -1,0 +1,44 @@
+# screen-ink
+
+Two small Rust programs that let Claude help you on screen.
+
+- **`screen-ink`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
+  The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
+  **Esc** closes it.
+- **`ink`**: draws circles, boxes, arrows and labels on top of a screen for a few seconds.
+  Clicks go through to the apps underneath, except on its red "X close" button.
+
+```
+ink --output DP-4 --secs 20 circle:2017,978,45:"Object tab" box:1995,110,2555,375:"Outliner"
+```
+
+## Build and install
+
+```
+cargo test
+cargo install --path . --root ~/.local     # puts ink and screen-ink in ~/.local/bin
+```
+
+niri starts `screen-ink` at login and binds `Mod+/` to `screen-ink --toggle`
+(see `~/.gitbashrc/niri/config.kdl`).
+
+## Reading the code
+
+Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/screen-ink.rs`.
+
+| File | What to look at |
+|---|---|
+| `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
+| `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `set_input_region`: making clicks pass through. |
+| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (win, panel) = (win.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. |
+
+Things worth knowing:
+
+- **Why `LD_PRELOAD`?** The layer-shell library has to load before Wayland's own library,
+  or windows come up as normal windows. `preload_layer_shell()` restarts the program once with it loaded first.
+- **Why an app id?** GTK keeps one copy of an app per login. Running `screen-ink --toggle` again
+  just sends "activate" to the running copy, which opens or closes the box.
+- **The gears:** two gears mesh only if their teeth are the same size (`m`). The small gear turns
+  the other way, faster by `n1 / n2`, and starts half a tooth off so its teeth fall into the big gear's gaps.
+- **Tokens:** each question is one `claude --as personal -p` run with a short prompt, no tools,
+  no thinking and a 960px screenshot. That's about 2,100 tokens, roughly 1¢.
