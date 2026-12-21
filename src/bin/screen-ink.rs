@@ -307,6 +307,14 @@ fn shrink(png: &[u8]) -> Result<Vec<u8>, String> {
     Ok(child.wait_with_output().map_err(|e| e.to_string())?.stdout)
 }
 
+/// Start a program without blocking, and collect it when it ends: a finished child nobody waits for
+/// stays as a zombie, and the Waybar gear (any child = busy) then spins forever.
+fn spawn_reaped(cmd: &mut Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 /// The claude command on the personal profile (never work), through claude-pool.
 fn claude() -> Command {
     let mut c = Command::new("claude");
@@ -369,11 +377,25 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Resu
 /// Ask `ink` (next to this program) to circle things on that screen.
 fn draw_on_screen(screen: &str, shapes: &[String]) {
     let ink = std::env::current_exe().map(|p| p.with_file_name("ink")).unwrap_or_else(|_| "ink".into());
-    let _ = Command::new(ink).args(["--output", screen, "--secs", "40"]).args(shapes).spawn();
+    spawn_reaped(Command::new(ink).args(["--output", screen, "--secs", "40"]).args(shapes));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finished_children_are_collected() {
+        // a finished child that nobody waits for stays as a zombie, and the Waybar gear spins forever
+        super::spawn_reaped(&mut std::process::Command::new("true"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let me = std::process::id().to_string();
+        let zombies = std::fs::read_dir("/proc").unwrap().flatten().filter(|e| {
+            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+            let f: Vec<&str> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
+            f.len() > 1 && f[0] == "Z" && f[1] == me
+        }).count();
+        assert_eq!(zombies, 0);
+    }
+
     #[test]
     fn claude_goes_through_the_pool() {
         let c = super::claude();
