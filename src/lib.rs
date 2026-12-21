@@ -1,11 +1,14 @@
 //! Shared pieces of screen-ink: the shape format, putting a window on a screen as an
-//! overlay ("layer shell"), and a pid file so only one copy of a program runs.
+//! overlay ("layer shell"), outlined regions, and a pid file so only one copy of a program runs.
 
 use gtk4 as gtk;
 use gtk::gdk;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Layer, LayerShell};
 use std::path::PathBuf;
+
+/// The one accent color for everything drawn on screen: a warm coral.
+pub const ACCENT: (f64, f64, f64) = (0.85, 0.47, 0.34);
 
 // ---- shapes -------------------------------------------------------------------------------
 
@@ -45,20 +48,35 @@ pub fn parse(arg: &str) -> Result<Shape, String> {
     })
 }
 
-/// Turn a shape back into its text form, with every number multiplied by `k`.
-/// Used to move a shape from a shrunk screenshot back to real screen pixels.
-pub fn scaled(arg: &str, k: f64) -> Option<String> {
-    let s = |v: f64| (v * k).round().to_string();
+/// Turn a shape back into its text form, moved from screenshot pixels to screen pixels:
+/// every number times `k`, then points shifted by `(dx, dy)` (where a cropped screenshot starts).
+pub fn to_screen(arg: &str, k: f64, (dx, dy): (f64, f64)) -> Option<String> {
+    let x = |v: f64| (v * k + dx).round().to_string();
+    let y = |v: f64| (v * k + dy).round().to_string();
     let with = |kind: &str, nums: Vec<String>, label: &str| {
         let nums = nums.join(",");
         if label.is_empty() { format!("{kind}:{nums}") } else { format!("{kind}:{nums}:{label}") }
     };
     Some(match parse(arg).ok()? {
-        Shape::Circle { x, y, r, label } => with("circle", vec![s(x), s(y), s(r)], &label),
-        Shape::Box { x1, y1, x2, y2, label } => with("box", vec![s(x1), s(y1), s(x2), s(y2)], &label),
-        Shape::Arrow { x1, y1, x2, y2, label } => with("arrow", vec![s(x1), s(y1), s(x2), s(y2)], &label),
-        Shape::Text { x, y, label } => with("text", vec![s(x), s(y)], &label),
+        Shape::Circle { x: cx, y: cy, r, label } => with("circle", vec![x(cx), y(cy), (r * k).round().to_string()], &label),
+        Shape::Box { x1, y1, x2, y2, label } => with("box", vec![x(x1), y(y1), x(x2), y(y2)], &label),
+        Shape::Arrow { x1, y1, x2, y2, label } => with("arrow", vec![x(x1), y(y1), x(x2), y(y2)], &label),
+        Shape::Text { x: tx, y: ty, label } => with("text", vec![x(tx), y(ty)], &label),
     })
+}
+
+/// A part of one screen the user outlined: the screen's name and x, y, width, height on it.
+pub type Region = (String, (i32, i32, i32, i32));
+
+/// Read `slurp -f "%o %X %Y %W %H"` output, like "DP-4 10 20 300 400".
+pub fn parse_region(s: &str) -> Option<Region> {
+    let mut parts = s.split_whitespace();
+    let screen = parts.next()?.to_string();
+    let n: Vec<i32> = parts.map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    match n[..] {
+        [x, y, w, h] if w > 0 && h > 0 => Some((screen, (x, y, w, h))),
+        _ => None,
+    }
 }
 
 // ---- overlay windows ------------------------------------------------------------------------
@@ -101,10 +119,15 @@ pub fn add_css(css: &str) {
 
 // ---- pid files -----------------------------------------------------------------------------
 
+/// A file in this login's private run folder, like /run/user/1000/screen-ink.region.
+pub fn run_file(name: &str) -> PathBuf {
+    let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000);
+    PathBuf::from(format!("/run/user/{uid}/{name}"))
+}
+
 /// Where a program keeps its pid, like /run/user/1000/screen-ink.pid.
 pub fn pid_file(name: &str) -> PathBuf {
-    let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000);
-    PathBuf::from(format!("/run/user/{uid}/{name}.pid"))
+    run_file(&format!("{name}.pid"))
 }
 
 /// The pid in `file`, but only if that process is still a copy of `program`
@@ -162,9 +185,20 @@ mod tests {
     }
 
     #[test]
-    fn scales_shapes() {
-        assert_eq!(scaled("circle:10,20,5:Overlays", 2.0).as_deref(), Some("circle:20,40,10:Overlays"));
-        assert_eq!(scaled("box:1,2,3,4", 2.0).as_deref(), Some("box:2,4,6,8"));
-        assert_eq!(scaled("blob:1,2", 2.0), None);
+    fn moves_shapes_to_the_screen() {
+        assert_eq!(to_screen("circle:10,20,5:Overlays", 2.0, (0.0, 0.0)).as_deref(), Some("circle:20,40,10:Overlays"));
+        assert_eq!(to_screen("box:1,2,3,4", 2.0, (0.0, 0.0)).as_deref(), Some("box:2,4,6,8"));
+        assert_eq!(to_screen("blob:1,2", 2.0, (0.0, 0.0)), None);
+        // from a crop at (100, 50): points move, a radius only scales
+        assert_eq!(to_screen("circle:10,20,5:x", 2.0, (100.0, 50.0)).as_deref(), Some("circle:120,90,10:x"));
+        assert_eq!(to_screen("arrow:1,2,3,4", 1.0, (100.0, 50.0)).as_deref(), Some("arrow:101,52,103,54"));
+    }
+
+    #[test]
+    fn reads_a_region() {
+        assert_eq!(parse_region("DP-4 10 20 300 400\n"), Some(("DP-4".into(), (10, 20, 300, 400))));
+        assert_eq!(parse_region("DP-4 10 20 0 400"), None); // a click, not a drag
+        assert_eq!(parse_region("DP-4 10 20"), None);
+        assert_eq!(parse_region(""), None);
     }
 }

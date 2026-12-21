@@ -5,8 +5,10 @@ Two small Rust programs that let Claude help you on screen.
 - **`screen-ink`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
   The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
   **Esc** closes it.
+  **Mod+Shift+/** first lets you drag over part of a screen, like a screenshot tool. The rest stays
+  dimmed while you ask, and Claude sees only that part (sharper, so it points more accurately).
 - **`ink`**: draws circles, boxes, arrows and labels on top of a screen for a few seconds.
-  Clicks go through to the apps underneath, except on its red "X close" button.
+  Clicks go through to the apps underneath, except on its round coral × button next to the drawing.
 
 ```
 ink --output DP-4 --secs 20 circle:2017,978,45:"Object tab" box:1995,110,2555,375:"Outliner"
@@ -19,7 +21,8 @@ cargo test
 cargo install --path . --root ~/.local     # puts ink and screen-ink in ~/.local/bin
 ```
 
-niri starts `screen-ink` at login and binds `Mod+/` to `screen-ink --toggle`
+niri starts `screen-ink` at login and binds `Mod+/` to `screen-ink --toggle` and `Mod+Shift+/` to
+`screen-ink --region` (needs `slurp`)
 (see `~/.gitbashrc/niri/config.kdl`).
 
 ## Reading the code
@@ -29,8 +32,8 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/screen-ink.rs`.
 | File | What to look at |
 |---|---|
 | `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
-| `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `set_input_region`: making clicks pass through. |
-| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (win, panel) = (win.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. |
+| `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
+| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (win, panel) = (win.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
 
 Things worth knowing:
 
@@ -40,5 +43,8 @@ Things worth knowing:
   just sends "activate" to the running copy, which opens or closes the box.
 - **The gears:** two gears mesh only if their teeth are the same size (`m`). The small gear turns
   the other way, faster by `n1 / n2`, and starts half a tooth off so its teeth fall into the big gear's gaps.
+- **Regions:** `screen-ink --region` runs `slurp`, saves the pick to `/run/user/<uid>/screen-ink.region`,
+  then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
+  `to_screen()` scales them and shifts them by where the crop starts.
 - **Tokens:** each question is one `claude --as personal -p` run with a short prompt, no tools,
   no thinking and a 960px screenshot. That's about 2,100 tokens, roughly 1¢.

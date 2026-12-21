@@ -7,6 +7,8 @@
 //!                                without --output it opens on the screen you are working on
 //!   screen-ink --toggle          open or close it; starts it, already open, if it isn't running
 //!                                (GTK app id: a second run talks to the first over D-Bus)
+//!   screen-ink --region          (Mod+Shift+/) drag over part of a screen first, like a screenshot
+//!                                tool: the rest stays dimmed while you ask about that part
 //!
 //! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
 //! no tools, no thinking and one shrunk screenshot, about 2,100 tokens.
@@ -18,7 +20,7 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use screen_ink::{focused_screen, make_overlay, put_on_screen, scaled};
+use screen_ink::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, to_screen, ACCENT};
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::io::Write;
@@ -30,6 +32,7 @@ const SHOT_W: u32 = 960; // screenshot width sent: keeps pointing accurate at ~7
 const HISTORY: usize = 3; // earlier questions and answers sent along, for follow-ups
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
 const APP_ID: &str = "gdn.sjf.ScreenInk"; // one copy per login: running it again pokes that copy
+const REGION_FILE: &str = "screen-ink.region"; // `--region` leaves the outlined part here for the running copy
 
 const CSS: &str = "
 window { background: transparent; }
@@ -49,10 +52,15 @@ window { background: transparent; }
 .reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
 ";
 
-fn prompt() -> String {
+fn prompt(shot_w: u32, region: bool) -> String {
+    let what = if region {
+        "the part of the user's screen they outlined (their question is most likely about it)"
+    } else {
+        "the user's screen"
+    };
     format!(
-        "You are a helpful assistant answering any question, on any topic. You also get a {SHOT_W}px-wide
-screenshot of the user's screen: use it only when the question is about something on screen.
+        "You are a helpful assistant answering any question, on any topic. You also get a {shot_w}px-wide
+screenshot of {what}: use it only when the question is about something on screen.
 Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.
 When pointing helps, add shapes in screenshot pixels: circle:X,Y,R:label | box:X1,Y1,X2,Y2:label |
 arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
@@ -61,9 +69,30 @@ arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let start_open = args.iter().any(|a| a == "--toggle");
+    let region = args.iter().any(|a| a == "--region");
+    let start_open = region || args.iter().any(|a| a == "--toggle");
     let output = args.iter().position(|a| a == "--output").and_then(|i| args.get(i + 1)).cloned();
-    screen_ink::preload_layer_shell();
+    screen_ink::preload_layer_shell(); // restarts this program once, so pick the region after it
+
+    if region {
+        // Outline part of a screen the way screenshot tools do: dark outside, clear inside.
+        let (r, g, b) = ACCENT;
+        let border = format!("{:02x}{:02x}{:02x}ff", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
+        let picked = Command::new("slurp")
+            .args(["-f", "%o %X %Y %W %H", "-b", "00000080", "-s", "00000000", "-w", "2", "-c", &border])
+            .env_remove("LD_PRELOAD") // the layer-shell library is for our windows, not slurp's
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        if parse_region(&picked).is_none() {
+            return glib::ExitCode::SUCCESS; // Esc, or a click instead of a drag
+        }
+        // The running copy picks it up when it opens (see `open` in build()).
+        if let Err(e) = std::fs::write(run_file(REGION_FILE), picked) {
+            eprintln!("screen-ink: could not save the region: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    }
 
     // GTK keeps one copy per app id. Starting it again (Mod+/ runs `screen-ink --toggle`)
     // just sends "activate" to the copy already running, and this new one exits.
@@ -85,6 +114,7 @@ struct State {
     shot: Option<Vec<u8>>,        // screenshot taken when the box opened
     busy: bool,                   // waiting for an answer
     history: Vec<(String, String)>,
+    region: Option<(i32, i32, i32, i32)>, // the outlined part of the screen, if any: x, y, width, height
 }
 
 /// Make the (hidden) box. Returns the function that opens or closes it.
@@ -97,7 +127,31 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
 
     let first = pinned.clone().or_else(focused_screen).unwrap_or_else(|| "DP-4".into());
     put_on_screen(&win, &first);
-    let st = Rc::new(RefCell::new(State { screen: first, shot: None, busy: false, history: vec![] }));
+    let st = Rc::new(RefCell::new(State { screen: first, shot: None, busy: false, history: vec![], region: None }));
+
+    // The veil: dims everything outside the outlined region while you ask about it. Clicks pass through.
+    let veil = gtk::ApplicationWindow::new(app);
+    make_overlay(&veil);
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        veil.set_anchor(edge, true);
+    }
+    veil.set_exclusive_zone(-1);
+    veil.set_keyboard_mode(KeyboardMode::None);
+    let veil_area = gtk::DrawingArea::new();
+    {
+        let st = st.clone();
+        veil_area.set_draw_func(move |_, cr, w, h| {
+            if let Some(r) = st.borrow().region {
+                draw_veil(cr, w as f64, h as f64, r);
+            }
+        });
+    }
+    veil.set_child(Some(&veil_area));
+    veil.connect_map(|veil| {
+        if let Some(surface) = veil.surface() {
+            surface.set_input_region(Some(&cairo::Region::create())); // empty: every click goes through
+        }
+    });
 
     // The widgets: a bar that swaps between the text entry and the "Thinking" pill,
     // and an answer that slides down under it.
@@ -138,16 +192,35 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     // Open: screenshot first (so the box never hides what you ask about), then fade in.
     let open = {
         let (win, panel, entry, st, pinned) = (win.clone(), panel.clone(), entry.clone(), st.clone(), pinned.clone());
+        let (veil, veil_area) = (veil.clone(), veil_area.clone());
         move || {
-            if pinned.is_none() {
-                if let Some(name) = focused_screen() {
-                    if put_on_screen(&win, &name) {
-                        st.borrow_mut().screen = name;
-                    }
+            // `--region` left an outlined part of a screen: open there, and dim the rest.
+            let file = run_file(REGION_FILE);
+            let region = std::fs::read_to_string(&file).ok().and_then(|s| parse_region(&s));
+            let _ = std::fs::remove_file(&file);
+            let target = match &region {
+                Some((name, _)) => Some(name.clone()),
+                None if pinned.is_none() => focused_screen(),
+                None => None,
+            };
+            if let Some(name) = target {
+                if put_on_screen(&win, &name) {
+                    st.borrow_mut().screen = name;
                 }
             }
             let screen = st.borrow().screen.clone();
-            st.borrow_mut().shot = grab(&screen);
+            st.borrow_mut().shot = grab(&screen); // before the veil and the box show up
+            st.borrow_mut().region = region.map(|(_, r)| r);
+            let screen_h = st.borrow().shot.as_deref().and_then(png_size).map_or(1440, |(_, h)| h);
+            win.set_margin(Edge::Top, box_top(st.borrow().region, screen_h));
+            win.set_visible(false); // shown again after the veil, so the box stays on top of it
+            if st.borrow().region.is_some() {
+                put_on_screen(&veil, &screen);
+                veil.set_visible(true);
+                veil_area.queue_draw();
+            } else {
+                veil.set_visible(false);
+            }
             panel.add_css_class("hidden");
             win.set_keyboard_mode(KeyboardMode::Exclusive); // type right away
             win.set_visible(true);
@@ -158,9 +231,11 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     };
     // Close: fade out, then really hide and give the keyboard back.
     let close = {
-        let (win, panel, drop, entry) = (win.clone(), panel.clone(), drop.clone(), entry.clone());
+        let (win, panel, drop, entry, veil, st) = (win.clone(), panel.clone(), drop.clone(), entry.clone(), veil.clone(), st.clone());
         move || {
             panel.add_css_class("hidden");
+            veil.set_visible(false);
+            st.borrow_mut().region = None;
             win.set_keyboard_mode(KeyboardMode::None);
             let (win, drop, entry) = (win.clone(), drop.clone(), entry.clone());
             glib::timeout_add_local_once(std::time::Duration::from_millis(210), move || {
@@ -171,9 +246,20 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         }
     };
     let toggle = {
-        let (win, panel, open, close) = (win.clone(), panel.clone(), open.clone(), close.clone());
+        let (win, panel, veil, open, close) = (win.clone(), panel.clone(), veil.clone(), open.clone(), close.clone());
         move || {
-            if win.is_visible() && !panel.has_css_class("hidden") { close() } else { open() }
+            let shown = win.is_visible() && !panel.has_css_class("hidden");
+            if !run_file(REGION_FILE).exists() {
+                if shown { close() } else { open() }
+            } else if shown {
+                // Mod+Shift+/ while open: open on the new region, once the old veil is off the screenshot.
+                veil.set_visible(false);
+                win.set_visible(false);
+                let open = open.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || open());
+            } else {
+                open()
+            }
         }
     };
 
@@ -190,16 +276,16 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             drop.set_reveal_child(false);
             stack.set_visible_child_name("think");
             panel.add_css_class("thinking");
-            let (shot, screen, history) = {
+            let (shot, screen, history, region) = {
                 let s = st.borrow();
-                (s.shot.clone(), s.screen.clone(), s.history.clone())
+                (s.shot.clone(), s.screen.clone(), s.history.clone(), s.region)
             };
             let (panel, stack, drop, reply, st, entry) =
                 (panel.clone(), stack.clone(), drop.clone(), reply.clone(), st.clone(), entry.clone());
             glib::spawn_future_local(async move {
                 let q2 = q.clone();
                 // The slow part runs on another thread so the animation keeps going.
-                let result = gtk::gio::spawn_blocking(move || ask(&q2, &history, shot.as_deref()))
+                let result = gtk::gio::spawn_blocking(move || ask(&q2, &history, shot.as_deref(), region))
                     .await
                     .unwrap_or_else(|_| Err("the question thread crashed".into()));
                 let text = match result {
@@ -235,6 +321,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         glib::Propagation::Proceed
     });
     win.add_controller(keys);
+    veil.present();
+    veil.set_visible(false);
     win.present();
     win.set_visible(false);
     if start_open {
@@ -287,7 +375,44 @@ fn gear(cr: &cairo::Context, (cx, cy): (f64, f64), r: f64, m: f64, teeth: usize,
     cr.arc_negative(cx, cy, r * 0.35, 0.0, -2.0 * PI); // the axle hole (drawn the other way = cut out)
 }
 
+/// Dim the whole screen except the region, and trace the region's edge.
+fn draw_veil(cr: &cairo::Context, w: f64, h: f64, (x, y, rw, rh): (i32, i32, i32, i32)) {
+    let (x, y, rw, rh) = (x as f64, y as f64, rw as f64, rh as f64);
+    cr.set_fill_rule(cairo::FillRule::EvenOdd); // the inner rectangle cuts a hole in the outer one
+    cr.rectangle(0.0, 0.0, w, h);
+    cr.rectangle(x, y, rw, rh);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.5);
+    let _ = cr.fill();
+    let (r, g, b) = ACCENT;
+    cr.set_source_rgb(r, g, b);
+    cr.set_line_width(2.0);
+    cr.rectangle(x - 1.0, y - 1.0, rw + 2.0, rh + 2.0); // just outside, so the region itself stays clear
+    let _ = cr.stroke();
+}
+
+/// Where the box's window goes (its top margin), so the box never hides the outlined region:
+/// just under it, or just over it when there's no room under it. 220 without a region.
+fn box_top(region: Option<(i32, i32, i32, i32)>, screen_h: i32) -> i32 {
+    const CSS_MARGIN: i32 = 70; // .panel's margin: the bar starts this far into the window
+    const BAR: i32 = 76; // the bar's height
+    const ROOM: i32 = 360; // the bar plus a few lines of answer
+    let Some((_, y, _, h)) = region else { return 220 };
+    if y + h + ROOM <= screen_h {
+        y + h + 16 - CSS_MARGIN
+    } else if y - 16 - BAR - CSS_MARGIN >= 0 {
+        y - 16 - BAR - CSS_MARGIN
+    } else {
+        220
+    }
+}
+
 // ---- asking Claude ------------------------------------------------------------------------------
+
+/// A PNG's width and height: stored in bytes 16..24.
+fn png_size(png: &[u8]) -> Option<(i32, i32)> {
+    let at = |i: usize| png.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as i32);
+    Some((at(16)?, at(20)?))
+}
 
 /// Screenshot of one screen, as PNG bytes.
 fn grab(screen: &str) -> Option<Vec<u8>> {
@@ -295,10 +420,12 @@ fn grab(screen: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// Shrink a PNG to SHOT_W wide and turn it into a JPEG (fewer tokens than a full screenshot).
-fn shrink(png: &[u8]) -> Result<Vec<u8>, String> {
+/// Cut a PNG down to `crop` (x, y, width, height), shrink it to `out_w` wide and turn it into a
+/// JPEG (fewer tokens than a full screenshot).
+fn shrink(png: &[u8], (x, y, w, h): (i32, i32, i32, i32), out_w: u32) -> Result<Vec<u8>, String> {
     let mut child = Command::new("magick")
-        .args(["-", "-resize", &format!("{SHOT_W}x"), "-quality", "80", "jpg:-"])
+        .args(["-", "-crop", &format!("{w}x{h}+{x}+{y}"), "+repage", "-resize", &format!("{out_w}x")])
+        .args(["-quality", "80", "jpg:-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -325,12 +452,16 @@ fn claude() -> Command {
     c
 }
 
-/// One claude call. Returns the answer and shapes already in screen pixels.
-fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Result<(String, Vec<String>), String> {
+/// One claude call, about the whole screen or just the outlined `region` of it.
+/// Returns the answer and shapes already in screen pixels.
+fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region: Option<(i32, i32, i32, i32)>)
+    -> Result<(String, Vec<String>), String> {
     let png = png.ok_or("no screenshot")?;
-    // A PNG stores its width in bytes 16..20.
-    let width = u32::from_be_bytes(png.get(16..20).ok_or("bad screenshot")?.try_into().unwrap());
-    let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png)?);
+    let (w, h) = png_size(png).ok_or("bad screenshot")?;
+    // ponytail: assumes screen scale 1 (slurp gives logical pixels, grim real ones); scale both if that changes.
+    let crop = region.unwrap_or((0, 0, w, h));
+    let out_w = (crop.2 as u32).min(SHOT_W); // a small region goes at full sharpness: better pointing
+    let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png, crop, out_w)?);
     let past: String = history.iter().rev().take(HISTORY).rev()
         .map(|(q, a)| format!("Earlier Q: {q}\nEarlier A: {a}\n"))
         .collect();
@@ -344,7 +475,7 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Resu
         .args(["-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
                "--output-format", "stream-json", "--tools", "", "--setting-sources", "",
                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"])
-        .args(["--system-prompt", &prompt(), "--json-schema", schema])
+        .args(["--system-prompt", &prompt(out_w, region.is_some()), "--json-schema", schema])
         .env("MAX_THINKING_TOKENS", "0") // no thinking: fewer output tokens
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -367,9 +498,9 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Resu
         return Err(if last.is_empty() { "no answer".into() } else { last });
     };
     let o = &res["structured_output"];
-    let k = width as f64 / SHOT_W as f64;
+    let (k, at) = (crop.2 as f64 / out_w as f64, (crop.0 as f64, crop.1 as f64));
     let shapes = o["shapes"].as_array().into_iter().flatten()
-        .filter_map(|s| s.as_str().and_then(|s| scaled(s, k)))
+        .filter_map(|s| s.as_str().and_then(|s| to_screen(s, k, at)))
         .collect();
     Ok((o["reply"].as_str().unwrap_or("").to_string(), shapes))
 }
@@ -394,6 +525,18 @@ mod tests {
             f.len() > 1 && f[0] == "Z" && f[1] == me
         }).count();
         assert_eq!(zombies, 0);
+    }
+
+    #[test]
+    fn the_box_never_hides_the_region() {
+        use super::box_top;
+        assert_eq!(box_top(None, 1440), 220);
+        // room under the region: the bar's top (window top + 70px CSS margin) sits 16px under it
+        assert_eq!(box_top(Some((100, 100, 400, 300)), 1440), 400 + 16 - 70);
+        // region near the bottom: the bar's bottom sits 16px over it
+        assert_eq!(box_top(Some((100, 900, 400, 500)), 1440), 900 - 16 - 76 - 70);
+        // region fills the screen: nowhere to go, keep the usual spot
+        assert_eq!(box_top(Some((0, 0, 2560, 1440)), 1440), 220);
     }
 
     #[test]
