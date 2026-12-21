@@ -307,6 +307,16 @@ fn shrink(png: &[u8]) -> Result<Vec<u8>, String> {
     Ok(child.wait_with_output().map_err(|e| e.to_string())?.stdout)
 }
 
+/// The claude command on the personal profile (never work), through claude-pool.
+fn claude() -> Command {
+    let mut c = Command::new("claude");
+    c.args(["--as", "personal"]);
+    // --setting-sources "" skips personal/shared/settings.json, which sets the same address for every other
+    // session: claude-pool (~/.claude-profiles/common/bin/claude-pool.py) picks whichever account has quota.
+    c.env("ANTHROPIC_BASE_URL", "http://127.0.0.1:8790");
+    c
+}
+
 /// One claude call. Returns the answer and shapes already in screen pixels.
 fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Result<(String, Vec<String>), String> {
     let png = png.ok_or("no screenshot")?;
@@ -322,8 +332,7 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Resu
     let schema = r#"{"type":"object","required":["reply","shapes"],"properties":{
         "reply":{"type":"string"},"shapes":{"type":"array","items":{"type":"string"}}}}"#;
 
-    let mut child = Command::new("claude")
-        .args(["--as", "personal"]) // the personal profile only, never work
+    let mut child = claude()
         .args(["-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
                "--output-format", "stream-json", "--tools", "", "--setting-sources", "",
                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"])
@@ -361,4 +370,14 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>) -> Resu
 fn draw_on_screen(screen: &str, shapes: &[String]) {
     let ink = std::env::current_exe().map(|p| p.with_file_name("ink")).unwrap_or_else(|_| "ink".into());
     let _ = Command::new(ink).args(["--output", screen, "--secs", "40"]).args(shapes).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn claude_goes_through_the_pool() {
+        let c = super::claude();
+        let url = c.get_envs().find(|(k, _)| *k == "ANTHROPIC_BASE_URL").and_then(|(_, v)| v);
+        assert_eq!(url.and_then(|v| v.to_str()), Some("http://127.0.0.1:8790"));
+    }
 }
