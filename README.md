@@ -5,6 +5,8 @@ Two small Rust programs that let Claude help you on screen.
 - **`screen-ink`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
   The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
   **Esc** closes it.
+  **Space** in the empty box starts dictation, like `/voice tap` in Claude Code: talk, then tap Space
+  again to send. Or click the microphone. Your voice stays on this machine and costs no tokens.
   **Mod+Shift+/** first lets you drag over part of a screen, like a screenshot tool. The rest stays
   dimmed while you ask, and Claude sees only that part (sharper, so it points more accurately).
 - **`ink`**: draws circles, boxes, arrows and labels on top of a screen for a few seconds.
@@ -34,6 +36,8 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/screen-ink.rs`.
 | `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. `struct Rect` with its `impl` block: a small type with methods. `set_color()`: what the "pen" is. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
 | `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
+| `src/voice.rs` | `Recording`: a struct that owns two running programs and a thread. `stop(mut self)` takes the recording itself, so Rust won't let you use it after it's stopped. |
+| `src/dictate.py` | The speech-to-text part, in 30 lines of Python. |
 
 Names in the code say what things are: `pen` is cairo's drawing context (examples online call it `cr`),
 `canvas` is a GTK drawing area, and a `Rect` has a `left`, `top`, `right` and `bottom`.
@@ -50,5 +54,8 @@ Things worth knowing:
 - **Regions:** `screen-ink --region` runs `slurp`, saves the pick to `/run/user/<uid>/screen-ink.region`,
   then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
   `to_screen()` scales them and shifts them by where the crop starts.
+- **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down
+  in about a second. `uv` fetches Whisper by itself the first time (about 460 MB with the model). Fewer than
+  three words are put in the box but not sent. The microphone goes off by itself after 10 minutes at most.
 - **Tokens:** each question is one `claude --as personal -p` run with a short prompt, no tools,
   no thinking and a 960px screenshot. That's about 2,100 tokens, roughly 1¢.

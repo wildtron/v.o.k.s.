@@ -4,6 +4,8 @@
 //!
 //! Screen coordinates: x counts pixels from the left edge, y counts pixels down from the top.
 
+pub mod voice;
+
 use gtk4 as gtk;
 use gtk::cairo;
 use gtk::gdk;

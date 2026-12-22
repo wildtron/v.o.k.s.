@@ -3,6 +3,9 @@
 //! gears, then grows back with the answer. If the answer points at something on screen, `ink`
 //! circles it. Esc or Mod+/ closes the box.
 //!
+//! To talk instead of type, tap Space in the empty box (or click the microphone), speak, and tap
+//! Space again: the words are sent if there are three or more. Esc cancels. See src/voice.rs.
+//!
 //!   screen-ink [--output DP-4]   run hidden in the background (niri starts it at login);
 //!                                without --output it opens on the screen you are working on
 //!   screen-ink --toggle          open or close it; starts it, already open, if it isn't running
@@ -25,9 +28,10 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
+use screen_ink::voice::{enough_words, Recording};
 use screen_ink::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
 use screen_ink::{Rect, ACCENT, BLACK};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -40,6 +44,7 @@ const HISTORY: usize = 3; // earlier questions and answers sent along, for follo
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
 const APP_ID: &str = "gdn.sjf.ScreenInk"; // one copy per login: running it again pokes that copy
 const REGION_FILE: &str = "screen-ink.region"; // `--region` leaves the outlined part here for the running copy
+const HINT: &str = "Ask anything… or tap Space to talk"; // shown in the empty box
 const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
 
 const CSS: &str = "
@@ -55,6 +60,8 @@ window { background: transparent; }
 .panel.hidden { opacity: 0; }
 .panel entry { font-size: 26px; min-height: 52px; background: transparent; border: none;
                box-shadow: none; outline: none; color: #fff; }
+.panel.listening { border-color: rgb(217,120,87); } /* the microphone is on: ACCENT, in lib.rs */
+.panel.listening entry image.right { color: rgb(217,120,87); animation: pulse 1.4s ease-in-out infinite; }
 .think { color: #d8d8e0; font-size: 20px; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0% { opacity: .45; } 50% { opacity: 1; } 100% { opacity: .45; } }
 .reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
@@ -132,6 +139,14 @@ struct State {
     busy: bool,                     // waiting for an answer
     history: Vec<(String, String)>, // earlier (question, answer) pairs
     region: Option<Rect>,           // the outlined part of the screen, if any
+    voice: Voice,                   // where dictation is
+}
+
+/// Where dictation is: each tap of Space moves it one step on.
+enum Voice {
+    Off,
+    Listening(Recording), // the microphone is on
+    Writing(u32),         // the microphone is off, and the words of the recording with this id are on their way
 }
 
 /// Make the (hidden) box. Returns the function that opens or closes it.
@@ -150,6 +165,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         busy: false,
         history: vec![],
         region: None,
+        voice: Voice::Off,
     }));
 
     // The veil: a second, full-screen window under the box. It dims everything outside the
@@ -180,8 +196,10 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
 
     // The widgets: a bar that swaps between the text entry and the "Thinking" pill,
     // and an answer that slides down under it.
-    let entry = gtk::Entry::builder().placeholder_text("Ask anything…").hexpand(true).build();
+    let entry = gtk::Entry::builder().placeholder_text(HINT).hexpand(true).build();
     entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
+    entry.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("audio-input-microphone-symbolic"));
+    entry.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Talk instead of typing (Space)"));
     let gears = gtk::DrawingArea::builder().content_width(58).content_height(40).build();
     gears.set_draw_func(|canvas, pen, _width, height| draw_gears(pen, height as f64, seconds(canvas)));
     gears.add_tick_callback(|canvas, _| {
@@ -260,11 +278,88 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             entry.grab_focus();
         }
     };
+    // Dictation, one step on: start listening, or stop and write down what was said.
+    let talk = {
+        let (panel, entry, answer, reply, state) =
+            (panel.clone(), entry.clone(), answer.clone(), reply.clone(), state.clone());
+        move || {
+            if state.borrow().busy {
+                return; // still answering the last question
+            }
+            let tell = {
+                let (answer, reply) = (answer.clone(), reply.clone());
+                move |text: &str| {
+                    reply.set_text(text);
+                    answer.set_reveal_child(true);
+                }
+            };
+            // Take the current step out of `state` (leaving Off), so we own the recording in it.
+            let step = std::mem::replace(&mut state.borrow_mut().voice, Voice::Off);
+            match step {
+                Voice::Off => match Recording::start() {
+                    Ok(recording) => {
+                        state.borrow_mut().voice = Voice::Listening(recording);
+                        panel.add_css_class("listening");
+                        entry.set_placeholder_text(Some("Listening… Space to send, Esc to cancel"));
+                    }
+                    Err(problem) => tell(&format!("Sorry, I can't listen: {problem}")),
+                },
+                Voice::Listening(recording) => {
+                    let id = recording.id();
+                    state.borrow_mut().voice = Voice::Writing(id);
+                    panel.remove_css_class("listening");
+                    entry.set_placeholder_text(Some("Writing it down…"));
+                    answer.set_reveal_child(false); // the last answer (or problem) is old news now
+                    let (entry, state) = (entry.clone(), state.clone());
+                    glib::spawn_future_local(async move {
+                        let words = gtk::gio::spawn_blocking(move || recording.stop())
+                            .await
+                            .unwrap_or_else(|_| Err("the dictation thread crashed".into()));
+                        if !matches!(state.borrow().voice, Voice::Writing(now) if now == id) {
+                            return; // cancelled meanwhile: nobody is waiting for these words
+                        }
+                        state.borrow_mut().voice = Voice::Off;
+                        entry.set_placeholder_text(Some(HINT));
+                        match words {
+                            Ok(words) if words.is_empty() => tell("I didn't hear any words."),
+                            Ok(words) => {
+                                // After anything already typed (the microphone button works then too).
+                                entry.set_text(format!("{} {words}", entry.text().trim()).trim());
+                                entry.set_position(-1); // cursor at the end
+                                if enough_words(&words) {
+                                    entry.emit_activate(); // the same as pressing Enter
+                                }
+                            }
+                            Err(problem) => tell(&format!("Sorry, dictation failed: {problem}")),
+                        }
+                    });
+                }
+                writing => state.borrow_mut().voice = writing, // nothing to do but wait: put it back
+            }
+        }
+    };
+    // Drop whatever is being said or written down. Returns whether there was anything to drop.
+    let hush = {
+        let (panel, entry, state) = (panel.clone(), entry.clone(), state.clone());
+        move || {
+            let step = std::mem::replace(&mut state.borrow_mut().voice, Voice::Off);
+            panel.remove_css_class("listening");
+            entry.set_placeholder_text(Some(HINT));
+            match step {
+                Voice::Off => return false,
+                Voice::Listening(recording) => recording.cancel(),
+                Voice::Writing(_) => {} // the words still come, but `talk` sees they're not wanted
+            }
+            true
+        }
+    };
     // Close: fade out, then really hide and give the keyboard back.
     let close = {
         let (window, panel, answer, entry, veil, state) =
             (window.clone(), panel.clone(), answer.clone(), entry.clone(), veil.clone(), state.clone());
+        let hush = hush.clone();
         move || {
+            hush(); // never leave the microphone on behind a closed box
             panel.add_css_class("hidden");
             veil.set_visible(false);
             state.borrow_mut().region = None;
@@ -346,14 +441,45 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         });
     }
 
-    let keys = gtk::EventControllerKey::new();
-    let close_on_escape = close.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            close_on_escape();
-            return glib::Propagation::Stop; // handled: don't pass Esc on to the entry
+    let on_microphone = talk.clone();
+    entry.connect_icon_press(move |_, icon| {
+        if icon == gtk::EntryIconPosition::Secondary {
+            on_microphone();
         }
-        glib::Propagation::Proceed
+    });
+
+    let keys = gtk::EventControllerKey::new();
+    // "Capture" = we see each key before the entry does, so a Space that means "talk" isn't typed.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let space_held = Rc::new(Cell::new(false)); // a held key repeats; only its first press counts
+    {
+        let (entry, state, space_held) = (entry.clone(), state.clone(), space_held.clone());
+        let close = close.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let dictating = !matches!(state.borrow().voice, Voice::Off);
+            match key {
+                gdk::Key::Escape => {
+                    // The first Esc cancels dictation, the next one closes the box.
+                    if !hush() {
+                        close();
+                    }
+                }
+                gdk::Key::space if dictating || entry.text().is_empty() => {
+                    if !space_held.replace(true) {
+                        talk();
+                    }
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter if dictating => talk(),
+                _ if dictating => {} // no typing while words are on their way into the box
+                _ => return glib::Propagation::Proceed, // not ours: let the entry have it
+            }
+            glib::Propagation::Stop
+        });
+    }
+    keys.connect_key_released(move |_, key, _, _| {
+        if key == gdk::Key::space {
+            space_held.set(false);
+        }
     });
     window.add_controller(keys);
     // Show each window once so it's set up, then hide it until it's wanted.
