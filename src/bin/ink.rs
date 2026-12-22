@@ -20,8 +20,8 @@ use gtk::cairo;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use screen_ink::{make_overlay, parse, pid_file, put_on_screen, running_pid, set_color, signal};
-use screen_ink::{Color, Rect, Shape, ACCENT, BLACK, WHITE};
+use voks::{make_overlay, parse, pid_file, put_on_screen, running_pid, set_color, signal};
+use voks::{Color, Rect, Shape, ACCENT, BLACK, WHITE};
 use std::f64::consts::PI;
 use std::time::Duration;
 
@@ -96,10 +96,10 @@ fn main() -> glib::ExitCode {
         eprintln!("usage: ink [--output DP-4] [--secs 20] circle:X,Y,R:label box:X1,Y1,X2,Y2:label ...");
         return glib::ExitCode::FAILURE;
     }
-    screen_ink::preload_layer_shell();
+    voks::preload_layer_shell();
 
     // A new drawing replaces the old one, so drawings never pile up or linger.
-    let pids = pid_file("screen-ink");
+    let pids = pid_file("ink");
     if let Some(old) = running_pid(&pids, "ink") {
         signal(old, 15);
     }
@@ -121,7 +121,7 @@ fn show(app: &gtk::Application, output: &str, secs: u32, shapes: Vec<Shape>) {
     put_on_screen(&window, output);
     // The fade is plain CSS: GTK animates `opacity` whenever the "hidden" class comes or goes.
     // (`{{` in format! is a literal `{`; `{FADE_MS}` drops the constant in.)
-    screen_ink::add_css(&format!(
+    voks::add_css(&format!(
         "window {{ background: transparent; }}
          drawingarea {{ opacity: 1; transition: opacity {FADE_MS}ms ease-out; }}
          drawingarea.hidden {{ opacity: 0; }}"

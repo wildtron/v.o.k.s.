@@ -1,8 +1,10 @@
-# screen-ink
+# V.O.K.S.
+
+**V**ery **O**pen **K**nowledge **S**creener. (It was called screen-ink until 2026-12-22.)
 
 Two small Rust programs that let Claude help you on screen.
 
-- **`screen-ink`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
+- **`voks`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
   The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
   **Esc** closes it.
   **Space** in the empty box starts dictation, like `/voice tap` in Claude Code: talk, then tap Space
@@ -20,22 +22,22 @@ ink --output DP-4 --secs 20 circle:2017,978,45:"Object tab" box:1995,110,2555,37
 
 ```
 cargo test
-cargo install --path . --root ~/.local     # puts ink and screen-ink in ~/.local/bin
+cargo install --path . --root ~/.local     # puts ink and voks in ~/.local/bin
 ```
 
-niri starts `screen-ink` at login and binds `Mod+/` to `screen-ink --toggle` and `Mod+Shift+/` to
-`screen-ink --region` (needs `slurp`)
+niri starts `voks` at login and binds `Mod+/` to `voks --toggle` and `Mod+Shift+/` to
+`voks --region` (needs `slurp`)
 (see `~/.gitbashrc/niri/config.kdl`).
 
 ## Reading the code
 
-Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/screen-ink.rs`.
+Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/voks.rs`.
 
 | File | What to look at |
 |---|---|
 | `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. `struct Rect` with its `impl` block: a small type with methods. `set_color()`: what the "pen" is. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
-| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
+| `src/bin/voks.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
 | `src/voice.rs` | `Recording`: a struct that owns two running programs and a thread. `stop(mut self)` takes the recording itself, so Rust won't let you use it after it's stopped. |
 | `src/dictate.py` | The speech-to-text part, in 30 lines of Python. |
 
@@ -47,11 +49,11 @@ Things worth knowing:
 
 - **Why `LD_PRELOAD`?** The layer-shell library has to load before Wayland's own library,
   or windows come up as normal windows. `preload_layer_shell()` restarts the program once with it loaded first.
-- **Why an app id?** GTK keeps one copy of an app per login. Running `screen-ink --toggle` again
+- **Why an app id?** GTK keeps one copy of an app per login. Running `voks --toggle` again
   just sends "activate" to the running copy, which opens or closes the box.
 - **The gears:** two gears mesh only if their teeth are the same size (`m`). The small gear turns
   the other way, faster by `n1 / n2`, and starts half a tooth off so its teeth fall into the big gear's gaps.
-- **Regions:** `screen-ink --region` runs `slurp`, saves the pick to `/run/user/<uid>/screen-ink.region`,
+- **Regions:** `voks --region` runs `slurp`, saves the pick to `/run/user/<uid>/voks.region`,
   then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
   `to_screen()` scales them and shifts them by where the crop starts.
 - **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down

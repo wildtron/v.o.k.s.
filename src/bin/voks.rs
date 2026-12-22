@@ -1,4 +1,4 @@
-//! screen-ink: a Spotlight-style ask box. Press Mod+/ (niri runs `screen-ink --toggle`), type a
+//! voks (V.O.K.S., "very open knowledge screener"): a Spotlight-style ask box. Press Mod+/ (niri runs `voks --toggle`), type a
 //! question about anything, press Enter. The bar morphs into a small "Thinking" pill with turning
 //! gears, then grows back with the answer. If the answer points at something on screen, `ink`
 //! circles it. Esc or Mod+/ closes the box.
@@ -6,11 +6,11 @@
 //! To talk instead of type, tap Space in the empty box (or click the microphone), speak, and tap
 //! Space again: the words are sent if there are three or more. Esc cancels. See src/voice.rs.
 //!
-//!   screen-ink [--output DP-4]   run hidden in the background (niri starts it at login);
+//!   voks [--output DP-4]   run hidden in the background (niri starts it at login);
 //!                                without --output it opens on the screen you are working on
-//!   screen-ink --toggle          open or close it; starts it, already open, if it isn't running
+//!   voks --toggle          open or close it; starts it, already open, if it isn't running
 //!                                (GTK app id: a second run talks to the first over D-Bus)
-//!   screen-ink --region          (Mod+Shift+/) drag over part of a screen first, like a screenshot
+//!   voks --region          (Mod+Shift+/) drag over part of a screen first, like a screenshot
 //!                                tool: the rest stays dimmed while you ask about that part
 //!
 //! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
@@ -28,9 +28,9 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use screen_ink::voice::{enough_words, Recording};
-use screen_ink::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
-use screen_ink::{Rect, ACCENT, BLACK};
+use voks::voice::{enough_words, Recording};
+use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
+use voks::{Rect, ACCENT, BLACK};
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::io::Write;
@@ -42,8 +42,8 @@ const MODEL: &str = "sonnet";
 const SHOT_WIDTH: u32 = 960; // screenshot width sent: keeps pointing accurate at ~700 image tokens
 const HISTORY: usize = 3; // earlier questions and answers sent along, for follow-ups
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
-const APP_ID: &str = "gdn.sjf.ScreenInk"; // one copy per login: running it again pokes that copy
-const REGION_FILE: &str = "screen-ink.region"; // `--region` leaves the outlined part here for the running copy
+const APP_ID: &str = "gdn.sjf.Voks"; // one copy per login: running it again pokes that copy
+const REGION_FILE: &str = "voks.region"; // `--region` leaves the outlined part here for the running copy
 const HINT: &str = "Ask anything… or tap Space to talk"; // shown in the empty box
 const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
 
@@ -89,7 +89,7 @@ fn main() -> glib::ExitCode {
     let start_open = pick_region || args.iter().any(|arg| arg == "--toggle");
     // The word after "--output", if there is one.
     let output = args.iter().position(|arg| arg == "--output").and_then(|at| args.get(at + 1)).cloned();
-    screen_ink::preload_layer_shell(); // restarts this program once, so pick the region after it
+    voks::preload_layer_shell(); // restarts this program once, so pick the region after it
 
     if pick_region {
         // Outline part of a screen the way screenshot tools do: dark outside, clear inside.
@@ -108,12 +108,12 @@ fn main() -> glib::ExitCode {
         }
         // The running copy picks it up when it opens (see `open` in build()).
         if let Err(problem) = std::fs::write(run_file(REGION_FILE), picked) {
-            eprintln!("screen-ink: could not save the region: {problem}");
+            eprintln!("voks: could not save the region: {problem}");
             return glib::ExitCode::FAILURE;
         }
     }
 
-    // GTK keeps one copy per app id. Starting it again (Mod+/ runs `screen-ink --toggle`)
+    // GTK keeps one copy per app id. Starting it again (Mod+/ runs `voks --toggle`)
     // just sends "activate" to the copy already running, and this new one exits.
     let app = gtk::Application::builder().application_id(APP_ID).build();
     // The toggle function, once the box is built. Read inside out: a function (`dyn Fn()`),
@@ -155,7 +155,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     make_overlay(&window);
     window.set_anchor(Edge::Top, true); // top only: centered left-right, like Spotlight
     window.set_margin(Edge::Top, BOX_TOP);
-    screen_ink::add_css(CSS);
+    voks::add_css(CSS);
 
     let first = pinned.clone().or_else(focused_screen).unwrap_or_else(|| "DP-4".into());
     put_on_screen(&window, &first);

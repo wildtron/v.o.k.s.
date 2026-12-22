@@ -1,4 +1,4 @@
-//! Shared pieces of screen-ink: the shape format, rectangles and colors, putting a window on a
+//! Shared pieces of voks: the shape format, rectangles and colors, putting a window on a
 //! screen as an overlay ("layer shell"), outlined regions, and a pid file so only one copy of a
 //! program runs.
 //!
@@ -218,13 +218,13 @@ pub fn add_css(css: &str) {
 
 // ---- pid files -----------------------------------------------------------------------------
 
-/// A file in this login's private run folder, like /run/user/1000/screen-ink.region.
+/// A file in this login's private run folder, like /run/user/1000/voks.region.
 pub fn run_file(name: &str) -> PathBuf {
     let uid = std::fs::metadata("/proc/self").map(|info| std::os::unix::fs::MetadataExt::uid(&info)).unwrap_or(1000);
     PathBuf::from(format!("/run/user/{uid}/{name}"))
 }
 
-/// Where a program keeps its pid, like /run/user/1000/screen-ink.pid.
+/// Where a program keeps its pid, like /run/user/1000/ink.pid.
 pub fn pid_file(name: &str) -> PathBuf {
     run_file(&format!("{name}.pid"))
 }
