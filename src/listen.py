@@ -30,19 +30,20 @@ import sys
 import threading
 from collections import deque
 
-MODEL = "small.en"
+MODEL = "large-v3-turbo"  # on the graphics card: hears much better, and takes 0.2 seconds
+SMALL_MODEL = "small.en"  # on the processor, when the graphics card can't: hears less well, takes 0.5 seconds
 HINT = "Voks, Claude"  # tells Whisper the names exist; without it, it writes "Vox"
 PIECE = 4096  # sound is handled in pieces of about a quarter second
 BEFORE = 2  # pieces kept from just before speech starts, so the first sound isn't cut off
 FIRST_LOOK = 5  # a quick look at the start of what's said, to open fast (1.3 seconds, some of it from before)…
-OPENING = 8  # …and a second one, to decide if the rest can be ignored (2 seconds)
+OPENING = 8  # …and a last one, to decide if the rest can be ignored (2 seconds)
 PAUSE = 3  # this many quiet pieces end a sentence (0.8 seconds); the message goes on
 LONGEST = 100  # write down at most this much at once (25 seconds)
 REFRESH = 2  # show new words after this many new pieces (half a second)
 WAIT = 24  # after just "Hey Voks", wait this long for the question (6 seconds)
 WAIT_MORE = 60  # after an answer, wait this long for a follow-up (15 seconds: they have to read it first)
-SEND = 59  # this much quiet after some words means they're done (15 seconds: room to think)…
-SEND_SOON = 12  # …or this much, if the last words sounded like an end: "…, you get it?" (3 seconds)
+SEND = 17  # this much more quiet after a sentence ends means they're done (5 seconds in all)…
+SEND_SOON = 9  # …or this much, if the last words sounded like an end: "…, you get it?" (3 seconds in all)
 GIVE_UP = 235  # with no words at all, stop listening after this much quiet (a minute)
 TOO_LONG = 2350  # and never listen for longer than this (10 minutes)
 
@@ -75,6 +76,16 @@ def called(text):
     return None
 
 
+# What Whisper makes of "Voks" when nobody told it that name exists: "Varks", "Vax", "Avox"…
+SOUNDS_LIKE = re.compile(r"^\W*(?:(?:hey|hi|hello|ok|okay)\W+)?(?:new\W+)?(?:clawed\b|a?v[aeou]{1,2}r?(?:x|cks?|ks|gs|cs)\b|box\W+(?P<rest>.*))", re.I | re.S)
+
+
+def sounds_called(text):
+    """Could this have been the name? "Box" only counts before an order: "Box, open Blender"."""
+    like = SOUNDS_LIKE.match(text)
+    return bool(CALL.match(text) or like and (like["rest"] is None or ASKING.match(like["rest"])))
+
+
 def after_name(call):
     """The words after the name. "New Voks" stays in, because it means something: start a new conversation."""
     return ("New Voks. " if call["new"] else "") + call["rest"].strip()
@@ -92,7 +103,8 @@ DONE = (
     r"|over to you|end of (?:message|question))"
 )
 THANKS = r"(?:\W+(?:thanks|thank you|please|now|voks|vox|claude))*"
-NEVER_MIND = r"(?:never ?mind|cancel(?: that| it| this)?|forget (?:it|that)|scratch that)"
+NEVER = r"never[ -]?mind(?: that| it| this| about (?:that|it|this))?(?:\W+(?:i'm (?:good|fine|okay|ok)|i(?:'ve)? got it|it's (?:fine|okay|ok)))?"
+CANCEL = r"(?:(?:oh|no|actually|sorry)\W+)*(?:cancel(?: that| it| this)?|forget (?:it|that)|scratch that)"
 FINISH = re.compile(
     # Where it may start: at the beginning, after the end of a sentence or a pause (a new line)…
     rf"(?:^|(?<=[.?!\n]))\W*{SO}{DONE}(?:\W+{SO}{DONE})*{THANKS}\W*$"
@@ -117,7 +129,8 @@ SOUNDS_DONE = re.compile(
     re.I,
 )
 DROP = re.compile(
-    rf"(?:^|(?<=[.?!\n]))\W*{SO}{NEVER_MIND}{THANKS}\W*$|^\W*{SO}{GO_AWAY}(?:\W+{SO}{GO_AWAY})*{THANKS}\W*$", re.I
+    # "Never mind" is clear at the end of anything, except "they never mind"; "cancel it" only as its own sentence.
+    rf"(?<!\bthey )(?<!\bi )(?<!\bwe )(?<!\byou )\b{NEVER}{THANKS}\W*$|(?:^|(?<=[.?!\n]))\W*{SO}{CANCEL}{THANKS}\W*$|^\W*{SO}{GO_AWAY}(?:\W+{SO}{GO_AWAY})*{THANKS}\W*$", re.I
 )
 
 
@@ -136,8 +149,9 @@ def dismissed(message):
 class Listener:
     """Feed it sound a piece at a time; it calls `say` with the lines listed at the top."""
 
-    def __init__(self, is_speech, write_down, say, dictating=False):
+    def __init__(self, is_speech, write_down, say, dictating=False, looks=(FIRST_LOOK, OPENING)):
         self.is_speech, self.write_down, self.say = is_speech, write_down, say
+        self.looks = looks  # when to look at a sentence that's still being said, in pieces
         self.before = deque(maxlen=BEFORE)
         self.next_message(taking=dictating)
 
@@ -177,7 +191,7 @@ class Listener:
             if not self.ignore:
                 self.sentence_done()
             self.next_sentence()
-        elif len(self.said) in (FIRST_LOOK, OPENING) and not self.taking and not self.ignore:
+        elif len(self.said) in self.looks and not self.taking and not self.ignore:
             self.check_opening()
 
     def show(self):
@@ -194,7 +208,7 @@ class Listener:
 
     def words(self, quick=False):
         """The current sentence as text, without "Hey Voks" in front."""
-        text = self.write_down(self.said, HINT if self.named else None, quick)
+        text = self.write_down(self.said, HINT if self.named else None, quick, before=" ".join(self.sentences))
         call = CALL.match(text)
         return after_name(call).strip() if call and (self.named or call["hey"]) else text.strip()
 
@@ -253,7 +267,7 @@ class Listener:
 
     def sure(self):
         """The hint can make Whisper hear the name in a cough. Listen again without it to be sure."""
-        return CALL.match(self.write_down(self.said[: OPENING + 2], None, quick=True)) is not None
+        return sounds_called(self.write_down(self.said[: OPENING + 2], None, quick=True))
 
     def wake(self, call):
         self.taking = self.named = True
@@ -263,18 +277,12 @@ class Listener:
 
 
 def load():
-    """The two real "ears": is there speech in this piece, and what was said."""
+    """The two real "ears" (is there speech in this piece, and what was said), and when to look early."""
     import numpy
-    from faster_whisper import WhisperModel
     from faster_whisper.vad import get_vad_model
 
     detector = get_vad_model()
-    options = dict(device="cpu", compute_type="int8", cpu_threads=4)  # 4 cores, and only while someone talks
-    try:
-        model = WhisperModel(MODEL, local_files_only=True, **options)
-    except Exception:
-        model = WhisperModel(MODEL, **options)  # first time on this machine: download it
-
+    model, looks = best_model()
     last = numpy.zeros(PIECE, numpy.float32)
 
     def is_speech(piece):
@@ -283,14 +291,53 @@ def load():
         last = piece
         return detector(both).ravel()[-8:].max() > 0.5
 
-    def write_down(pieces, hint, quick=False):
+    def write_down(pieces, hint, quick=False, before=""):
         # quick: take the first guess instead of weighing five; for words that get another look later.
-        parts, _ = model.transcribe(
-            numpy.concatenate(pieces), hotwords=hint, condition_on_previous_text=False, beam_size=1 if quick else 5
-        )
-        return " ".join(part.text.strip() for part in parts if part.no_speech_prob < 0.6)
+        # before: what they said just before, so it knows what this is about.
+        nonlocal model
+        options = dict(language="en", hotwords=hint, initial_prompt=before or None, condition_on_previous_text=False)
+        while True:
+            try:
+                parts, _ = model.transcribe(numpy.concatenate(pieces), beam_size=1 if quick else 5, **options)
+                return " ".join(part.text.strip() for part in parts if part.no_speech_prob < 0.6)
+            except RuntimeError as problem:
+                if model.model.device == "cpu":
+                    raise
+                # Something else, like Blender, filled up the graphics card: go on without it.
+                print(f"voks: {problem}; using the processor from now on", file=sys.stderr)
+                model = small_model()
 
-    return is_speech, write_down
+    return is_speech, write_down, looks
+
+
+def best_model():
+    """The good model on the graphics card, or else the small one. The card is fast enough to look at every piece."""
+    try:
+        import ctypes
+        import glob
+
+        import nvidia  # the card's math libraries; Whisper finds them once they're loaded
+
+        for name in ("cublas", "cudnn"):
+            for library in sorted(glob.glob(f"{list(nvidia.__path__)[0]}/{name}/lib/*.so*")):
+                ctypes.CDLL(library, mode=ctypes.RTLD_GLOBAL)
+        return open_model(MODEL, device="cuda", compute_type="int8_float16"), range(FIRST_LOOK, OPENING + 1)
+    except Exception as problem:
+        print(f"voks: can't use the graphics card ({problem}); using the processor", file=sys.stderr)
+        return small_model(), (FIRST_LOOK, OPENING)
+
+
+def small_model():
+    return open_model(SMALL_MODEL, device="cpu", compute_type="int8", cpu_threads=4)  # 4 cores, only while someone talks
+
+
+def open_model(name, **options):
+    from faster_whisper import WhisperModel
+
+    try:
+        return WhisperModel(name, local_files_only=True, **options)
+    except Exception:
+        return WhisperModel(name, **options)  # first time on this machine: download it
 
 
 def loudness(sound):
@@ -343,8 +390,8 @@ def main(way, off_switch):
             line = "problem no sound from the microphone. Is the right one set as default?"
         out(line)
 
-    is_speech, write_down = load()
-    listener = Listener(is_speech, write_down, say, dictating=way == "dictate")
+    is_speech, write_down, looks = load()
+    listener = Listener(is_speech, write_down, say, dictating=way == "dictate", looks=looks)
     while way == "dictate" or not os.path.exists(off_switch):
         item = inbox.get()
         if not isinstance(item, str):
@@ -407,6 +454,12 @@ def check():
     ]:
         assert called(text) is None, text
 
+    for text in ["Voks", "Hey Vox.", "Hey, Varks, what is...", "VARX open.", "AVOX, what is on my", "Box Open Blender.", "Vax!", "Claude fix it", "Clawed, fix it."]:
+        assert sounds_called(text), text
+    for text in ["", "Hey folks, welcome", "The box is", "Box it up", "Works for me.", "Hey Max, open the door", "Thank you.", "Hey.",
+                 "Volkswagen is", "Vocals are too", "Various things", "Hey, box the shoes", "Fox News said"]:
+        assert not sounds_called(text), text
+
     for text, message in {
         "What is on my screen? Okay, that's all.": "What is on my screen?",
         "What is on my screen? That's it, thanks.": "What is on my screen?",
@@ -443,16 +496,18 @@ def check():
 
     for text in ["Never mind.", "Rename the folder. Never mind.", "Rename the folder. Actually, no.\nOkay, cancel that.",
                  "Close.", "Okay, close it.", "No, thanks.", "No thank you, Voks.", "Go away.", "You can close now.",
-                 "Stop listening, please.", "I don\u2019t need it anymore.", "Nope, nothing else.", "Nothing."]:
+                 "Stop listening, please.", "Nevermind", "Actually, nevermind.", "Oh, never-mind.", "Never mind that.",
+                 "You know what, never mind.", "What's on my screen nevermind", "What's on my screen, never mind.",
+                 "Never mind, I'm good.", "Never mind about it.", "I said never mind.", "Oh no, cancel that.", "I don\u2019t need it anymore.", "Nope, nothing else.", "Nothing."]:
         assert dismissed(text), text
     for text in ["Save the file. Close it.", "How do I close this window?", "Close the file and commit.", "Stop the server.",
-                 "They never mind.", "Add a button to cancel it.", "No, the other one.", "Nothing works here."]:
+                 "They never mind.", "I never mind.", "Never mind the colors, fix the text.", "Add a button to cancel it.", "No, the other one.", "Nothing works here."]:
         assert not dismissed(text), text
 
     # The flow, with words standing in for sound ("" is quiet).
     def run(*pieces, **options):
         lines = []
-        listener = Listener(bool, lambda said, hint, quick=False: " ".join(word for word in said if word), lines.append, **options)
+        listener = Listener(bool, lambda said, hint, quick=False, before="": " ".join(word for word in said if word), lines.append, **options)
         for piece in pieces:
             if piece == "FINISH":
                 listener.finish()
@@ -479,7 +534,14 @@ def check():
     assert run("Hey", "Voks", *quiet, "help", *long_quiet) == ["wake voks", "typed help", "ask help"]
     # "you get it?" sends after a short pause, unless they go on
     assert run("Hey", "Voks,", "fix", "it,", "you", "get", "it?", *[""] * 20)[-1] == "ask fix it, you get it?"
-    assert run("Hey", "Voks,", "fix", "it,", "right?", *quiet, "Like", "before", *[""] * 20)[-1] == "typed fix it, right? Like before"
+    assert run("Hey", "Voks,", "fix", "it,", "right?", *quiet, "Like", "before", *[""] * 10)[-1] == "typed fix it, right? Like before"
+    # how long a quiet moment is, in seconds: 5 sends it, 3 does after "right?", and 4 or 2 don't yet
+    def pause(seconds):
+        return [""] * round(seconds * 16000 / PIECE)
+    assert run("Hey", "Voks,", "fix", "it", *pause(4.4))[-1] == "typed fix it"
+    assert run("Hey", "Voks,", "fix", "it", *pause(5.2))[-1] == "ask fix it"
+    assert run("Hey", "Voks,", "fix", "it,", "right?", *pause(2.5))[-1] == "typed fix it, right?"
+    assert run("Hey", "Voks,", "fix", "it,", "right?", *pause(3.2))[-1] == "ask fix it, right?"
     assert run("so", "I", "said", "to", "them", "that", "is", "hey", "Voks", "what", *quiet) == []
     # a long question opens the box before it's finished
     assert run("Hey", "Voks", "what", "is", "on", "my", "big") == ["wake voks"]

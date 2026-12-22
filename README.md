@@ -10,12 +10,12 @@ Two small Rust programs that let Claude help you on screen.
   Tell it to **do** something ("open Blender", "scroll down", "type Bob in the name field and click OK") and it does,
   in small steps, looking at the screen in between. It asks before risky steps: say, type or click yes or no.
   Say **"stop"** to halt it.
-  Or say **"Hey Voks"** and just talk. The window you're in decides where your words go: a Claude Code session
-  gets them typed in and sent, a terminal gets them typed (you press Enter), anywhere else it's a question for voks.
-  "Hey Voks, **type** …" types into any other window; "Hey Voks, **question** …" asks voks even from a Claude session.
-  "**Claude**, …" works too, in a Claude session.
-  Bars move with your voice while it's recording, and your words show up as you talk. It sends when you say
-  "that's all", "go ahead", "check it out" and the like, or go quiet for 15 seconds (3 after "you get it?").
+  Or say **"Hey Voks"** and just talk. The name decides who gets your words: "Hey Voks" is for voks, "**Claude**, …"
+  (surest: "Hey Claude, …") is typed and sent to the Claude Code session you're in. From a session, "Hey Voks, **tell
+  Claude** …" passes it on, and so does an order that's clearly for that session ("run the tests"): Claude decides, and in
+  doubt it's for voks. "Hey Voks, **type** …" types into the window you're in (in a terminal, you press Enter).
+  Bars move with your voice while it's recording, and your words show up as you talk. It sends after 5 quiet seconds
+  (3 after "you get it?" and the like), or at once when you say "that's all" or "go ahead".
   "Never mind" or "close" drops it. Tapping **Space** in the empty box also starts and ends dictation.
   `voks --mute` (or a middle-click on the Waybar icon) stops it listening for its name, and starts it again.
   **Mod+Shift+/** first lets you drag over part of a screen, like a screenshot tool. The rest stays
@@ -77,11 +77,11 @@ Things worth knowing:
   its answer if the question was about something new; then the older part isn't sent any more. Once a conversation
   is long (about 1,000 tokens), Claude sums it up along with an answer, and the summary goes instead. You can read
   everything back in the chat; it's kept in `~/.local/state/voks-chat.jsonl`, readable only by you.
-- **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down.
-  `uv` fetches Whisper by itself the first time (about 460 MB with the model). It uses up to 4 cores
-  while someone talks, at low priority.
+- **Dictation:** `pw-record` records the default microphone and Whisper writes it down: `large-v3-turbo` on
+  the NVIDIA card (about 0.9 GB of its memory), or `small.en` on 4 CPU cores if the card is missing or full. After falling
+  back it stays on the small one until voks restarts. `uv` fetches everything by itself the first time (about 3 GB).
 - **"Hey Voks":** a small speech detector runs all the time (about 0.2% of a CPU core in a quiet room); Whisper wakes
   up only when someone talks. The name has to come first: "I think Voks can…" and "Voks is…" are about it, not to it.
-  No sound is saved or sent; Claude gets only the words of a question. Takes about 550 MB of memory.
+  No sound is saved or sent; Claude gets only the words of a question. 
 - **Tokens:** about 1,100 for a question, or 1,800 (0.8¢) with a screenshot, which goes along only if the question sounds
   like it's about the screen. If that guess is wrong, Claude asks for it and voks sends it. Dictation costs nothing.

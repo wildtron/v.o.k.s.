@@ -12,7 +12,8 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 const SCRIPT: &str = include_str!("listen.py"); // baked into the program, so there's no extra file to install
-const PACKAGE: &str = "faster-whisper==1.2.1";
+// The speech program, and the math libraries it needs on an NVIDIA card (1.2 GB, downloaded once).
+const PACKAGES: &str = "--with faster-whisper==1.2.1 --with nvidia-cublas-cu12==12.9.3.13 --with nvidia-cudnn-cu12==9.29.0.40";
 
 /// What to listen for.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,8 +36,8 @@ impl Ears {
         // `3<&0` keeps our orders on number 3, because the sound takes the usual input, 0.
         let shell = r#"exec 3<&0
             pw-record --rate 16000 --channels 1 --format s16 --raw - </dev/null 3<&- | {
-                with="--no-project --python 3.12 --with $1"
-                uv run --offline $with python -c "import faster_whisper" 2>/dev/null </dev/null 3<&- && offline=--offline
+                with="--no-project --python 3.12 $1"
+                uv run --offline $with python -c "import faster_whisper, nvidia" 2>/dev/null </dev/null 3<&- && offline=--offline
                 exec nice -n 10 uv run $offline $with python -c "$2" "$3" "$4" # nice: your other programs go first
             }"#;
         // The Waybar icon looks for the name "voks-wake": waiting for the name doesn't count as busy.
@@ -47,7 +48,7 @@ impl Ears {
         let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_PIPE);
         launcher.unsetenv("LD_PRELOAD"); // the layer-shell library is only for our own windows
         launcher.set_cwd(std::env::temp_dir());
-        let words = ["sh", "-c", shell, name, PACKAGE, SCRIPT, way].map(OsStr::new);
+        let words = ["sh", "-c", shell, name, PACKAGES, SCRIPT, way].map(OsStr::new);
         let off_switch = off_switch();
         let process = launcher
             .spawn(&[&words[..], &[off_switch.as_os_str()]].concat())

@@ -13,6 +13,44 @@ pub enum Place {
     Terminal(String), // a shell waiting for a command
 }
 
+/// Who a spoken message is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Goal {
+    Voks,         // a question or an order for voks itself
+    Place(Place), // to be typed there
+    Anywhere,     // to be typed into whatever has the keyboard
+}
+
+/// Who is this for? You decide with the name you call: "Hey Voks" talks to voks, "Claude" (`to_claude`)
+/// to the session in front. "Hey Voks, type …" and "tell Claude …" pass words on. `near` is the session
+/// or terminal in front. Gives the words without those first ones.
+pub fn meant_for<'a>(words: &'a str, to_claude: bool, near: &Option<Place>) -> (Goal, &'a str) {
+    if let Some(question) = after_word(words, "question") {
+        return (Goal::Voks, question);
+    }
+    if let Some(place @ Place::Claude(_)) = near {
+        if to_claude {
+            return (Goal::Place(place.clone()), words);
+        }
+        for way in ["tell claude to", "ask claude to", "tell claude", "ask claude"] {
+            if let Some(rest) = after_word(words, way) {
+                return (Goal::Place(place.clone()), rest);
+            }
+        }
+    }
+    match after_word(words, "type") {
+        Some(rest) => (near.clone().map_or(Goal::Anywhere, Goal::Place), rest),
+        None => (Goal::Voks, words),
+    }
+}
+
+/// If `text` starts with `word`, gives what comes after it: "Question, why?" and "question" give "why?".
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.get(word.len()..).filter(|_| text[..word.len()].eq_ignore_ascii_case(word))?;
+    let words = rest.trim_start_matches([' ', ',', ':', '.']);
+    (words.len() < rest.len() && !words.is_empty()).then_some(words) // "typed it" doesn't start with "type"
+}
+
 /// Run a command and give what it printed, or None if it failed.
 fn output_of(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).env_remove("LD_PRELOAD").output().ok()?;
@@ -106,6 +144,36 @@ fn shows(prompt: &str, words: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_who_you_are_talking_to() {
+        let (claude, shell) = (Some(Place::Claude("%1".into())), Some(Place::Terminal("%2".into())));
+        // Said to Voks: it's for Voks, whatever window you're in.
+        for near in [&claude, &shell, &None] {
+            for words in ["what is this error?", "open Blender", "run the tests", "typed it wrong, didn't I?", "tell me a joke"] {
+                assert_eq!(meant_for(words, false, near), (Goal::Voks, words));
+            }
+            assert_eq!(meant_for("Question, why?", false, near), (Goal::Voks, "why?"));
+        }
+        // …unless you say to pass it on.
+        assert_eq!(meant_for("type fix the test", false, &claude), (Goal::Place(claude.clone().unwrap()), "fix the test"));
+        assert_eq!(meant_for("Tell Claude to fix the test", false, &claude), (Goal::Place(claude.clone().unwrap()), "fix the test"));
+        assert_eq!(meant_for("Type ls", false, &shell), (Goal::Place(shell.clone().unwrap()), "ls"));
+        assert_eq!(meant_for("type hello", false, &None), (Goal::Anywhere, "hello"));
+        assert_eq!(meant_for("tell Claude to fix it", false, &shell), (Goal::Voks, "tell Claude to fix it")); // no session here
+        // Said to Claude: it goes to the session, word for word.
+        assert_eq!(meant_for("what is this error?", true, &claude), (Goal::Place(claude.clone().unwrap()), "what is this error?"));
+        assert_eq!(meant_for("question, why?", true, &claude), (Goal::Voks, "why?"));
+    }
+
+    #[test]
+    fn finds_what_comes_after_a_word() {
+        assert_eq!(after_word("Question, why?", "question"), Some("why?"));
+        assert_eq!(after_word("type hello there", "type"), Some("hello there"));
+        assert_eq!(after_word("typed it", "type"), None);
+        assert_eq!(after_word("type", "type"), None);
+        assert_eq!(after_word("é", "type"), None); // shorter, and not plain letters: no panic
+    }
 
     #[test]
     fn finds_the_prompt() {

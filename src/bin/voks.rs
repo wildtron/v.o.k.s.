@@ -40,7 +40,7 @@ use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
 use voks::chat::{about_screen, sounds_like_order, wants_new_chat, yes_or_no, Chat};
 use voks::hands::{in_terminal, windows, Action, Window};
-use voks::session::{focused_place, type_anywhere, type_into, Place};
+use voks::session::{focused_place, meant_for, type_anywhere, type_into, Goal, Place};
 use voks::voice::{enough_words, off_switch, toggle_mute, Ears, Listen};
 use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, state_file, to_screen};
 use voks::{Rect, ACCENT, BLACK};
@@ -63,9 +63,8 @@ const APP_ID: &str = "gdn.sjf.Voks"; // one copy per login: running it again pok
 const BARS: usize = 14; // how many sound bars show while you talk
 const REGION_FILE: &str = "voks.region"; // `--region` leaves the outlined part here for the running copy
 const HINT: &str = "Ask, or tap Space to talk"; // shown in the empty box
-const LISTENING: &str = "Listening… say \"that's all\" to send"; // …and while you talk,
-const TO_CLAUDE: &str = "To Claude Code… say \"that's all\""; // depending on where it goes
-const TO_TERMINAL: &str = "To the terminal… say \"that's all\""; // (typed, but Enter is up to you)
+const LISTENING: &str = "Listening… stop talking to send"; // …and while you talk,
+const TO_CLAUDE: &str = "To Claude Code… stop talking to send"; // to voks or to a session
 const NOTE_TOP: i32 = 160; // how far down a note goes, like "To Claude Code…"
 
 const CSS: &str = "
@@ -92,6 +91,13 @@ window { background: transparent; }
 @keyframes pulse { 0% { opacity: .45; } 50% { opacity: 1; } 100% { opacity: .45; } }
 .reply { color: #c9c9d3; font-size: 17px; font-style: italic; margin: 6px 6px 2px; }
 ";
+
+/// Goes with the instructions when a Claude Code session is in front.
+const IN_SESSION: &str = "
+The user called you by name, but the window in front is a Claude Code session: another assistant, busy with the code of
+one of their projects. Set for_session, and leave reply empty and the other fields false, only if these words are clearly
+work for that one: changing, testing or committing its code, or answering something it asked. Everything else is for you:
+any question, anything about you (Voks), their screen, windows, apps or the web. If in doubt, it's for you.";
 
 /// The instructions Claude gets before every question. `shot` is the screenshot that goes along, if any.
 fn prompt(shot: Option<&Shot>) -> String {
@@ -184,6 +190,7 @@ struct State {
     follow_up: Option<Ears>,        // the question came by "Hey Voks": listen for a follow-up after the answer
     region: Option<Rect>,           // the outlined part of the screen, if any
     message: Option<Message>,       // the message being spoken, if any
+    near: Option<Place>,            // the Claude session the last spoken message came from: it may turn out to be for that
     task: Option<Task>,             // something being done on the desktop
     name_ears: Option<Ears>,        // the one that listens for "Hey Voks"; also for "yes" and "stop" during a task
 }
@@ -198,7 +205,8 @@ struct Task {
 
 /// A message being spoken.
 struct Message {
-    place: Option<Place>, // where to type it; None means it's a question for voks itself
+    near: Option<Place>, // the Claude session or terminal you were in
+    to_claude: bool, // they called "Claude", not voks
     ears: Ears,      // who is listening
     by_name: bool,   // started by "Hey Voks" (else by Space or the microphone button)
     opened: bool,    // did that open the box? Then it closes again if nothing is said
@@ -223,6 +231,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         follow_up: None,
         region: None,
         message: None,
+        near: None,
         task: None,
         name_ears: None,
     }));
@@ -578,36 +587,38 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 return;
             }
             if event == "wake" {
-                if state.borrow().busy || state.borrow().message.is_some() {
-                    ears.forget(); // already answering or listening
+                let hidden = !window.is_visible() || panel.has_css_class("hidden");
+                if state.borrow().busy {
+                    ears.forget();
+                    if hidden {
+                        open();
+                    }
+                    tell("One moment, I'm still on the last one.");
+                    return;
+                }
+                if state.borrow().message.is_some() {
+                    ears.forget(); // already listening
                     return;
                 }
                 // (A note, like "I didn't type this", doesn't count as the chat being open.)
-                let opened = !window.is_visible()
-                    || panel.has_css_class("hidden")
-                    || window.keyboard_mode() == KeyboardMode::None;
-                // The window you're in decides: a Claude session or a terminal gets your words typed in,
-                // anywhere else, the chat itself included, it's a question for voks. So is "new Voks".
+                let opened = hidden || window.keyboard_mode() == KeyboardMode::None;
+                // The name decides who gets the words: "Claude" is the session you're in, "Hey Voks" is voks.
+                // Voks still remembers the session, for "type …", or if it turns out you meant that one.
                 let in_chat = !opened && window.is_active();
-                let place = if in_chat || words == "new" { None } else { focused_place() };
-                let hint = match &place {
-                    Some(Place::Claude(_)) => TO_CLAUDE,
-                    _ if words == "claude" => {
-                        ears.forget(); // there's no Claude session here to talk to
-                        return;
-                    }
-                    Some(Place::Terminal(_)) => TO_TERMINAL,
-                    None => LISTENING,
-                };
-                match &place {
-                    Some(_) if opened => open_note(),
-                    Some(_) => {} // the chat is open next to it: its box shows the words just as well
-                    None if opened => open(),
-                    None => {}
+                let near = if in_chat || words == "new" { None } else { focused_place() };
+                let to_claude = words == "claude";
+                if to_claude && !matches!(near, Some(Place::Claude(_))) {
+                    ears.forget(); // there's no Claude session here to talk to
+                    return;
                 }
-                show_listening(hint);
+                match (opened, to_claude) {
+                    (true, true) => open_note(),
+                    (true, false) => open(),
+                    (false, _) => {} // the chat is open already: its box shows the words just as well
+                }
+                show_listening(if to_claude { TO_CLAUDE } else { LISTENING });
                 state.borrow_mut().message =
-                    Some(Message { place, ears: ears.clone(), by_name: true, opened, typed: false, finishing: false });
+                    Some(Message { near, to_claude, ears: ears.clone(), by_name: true, opened, typed: false, finishing: false });
                 return;
             }
             // Everything else is about a message: only wanted if it's still the one being spoken.
@@ -626,23 +637,16 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 return;
             }
             let Some(message) = message_over() else { return };
-            // A message to type somewhere: into the place you were in, or "Hey Voks, type …" anywhere.
-            // "Question, …" is for voks after all.
-            let question = after_word(words, "question");
-            let to_type = after_word(words, "type").filter(|_| message.by_name && message.place.is_none());
-            match (event, &message.place, to_type) {
-                ("ask", Some(_), _) if question.is_none() => {
-                    deliver(message.place, words.to_string(), !message.opened);
-                    return;
+            let (goal, words) = if message.by_name { meant_for(words, message.to_claude, &message.near) } else { (Goal::Voks, words) };
+            if event == "ask" {
+                match goal {
+                    Goal::Place(place) => return deliver(Some(place), words.to_string(), !message.opened),
+                    Goal::Anywhere => return deliver(None, words.to_string(), !message.opened),
+                    Goal::Voks if message.to_claude && message.opened => open(), // the whole chat, with the keyboard and a screenshot
+                    Goal::Voks => {}
                 }
-                ("ask", None, Some(to_type)) => {
-                    deliver(None, to_type.to_string(), false);
-                    return;
-                }
-                ("ask", Some(_), _) if message.opened => open(), // the whole chat, with the keyboard and a screenshot
-                _ => {}
+                state.borrow_mut().near = message.near.filter(|place| matches!(place, Place::Claude(_)));
             }
-            let words = question.filter(|_| message.place.is_some()).unwrap_or(words);
             match event {
                 "ask" => {
                     answer.set_reveal_child(false);
@@ -699,7 +703,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             match Ears::open(Listen::ToDictation) {
                 Ok(ears) => {
                     state.borrow_mut().message =
-                        Some(Message { place: None, ears: ears.clone(), by_name: false, opened: false, typed: false, finishing: false });
+                        Some(Message { near: None, to_claude: false, ears: ears.clone(), by_name: false, opened: false, typed: false, finishing: false });
                     show_listening(LISTENING);
                     glib::spawn_future_local(follow(ears));
                 }
@@ -737,7 +741,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             if let Some(ears) = ears.filter(|_| window.is_visible() && !panel.has_css_class("hidden")) {
                 ears.more();
                 state.borrow_mut().message =
-                    Some(Message { place: None, ears, by_name: true, opened: false, typed: false, finishing: false });
+                    Some(Message { near: None, to_claude: false, ears, by_name: true, opened: false, typed: false, finishing: false });
                 show_listening("Anything else? I'm listening…");
             }
         }
@@ -924,17 +928,19 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             talk_list.append(&asked);
             thinking.set_visible(true);
             // Copy out what the question needs, so the other thread doesn't touch `state`.
+            let near = state.borrow_mut().near.take(); // only for this question
             let (screen, region, context, sum_up) = {
                 let now = state.borrow();
                 (now.screen.clone(), now.region, now.chat.context(), now.chat.is_long())
             };
             let (window, thinking, talk_list, state, entry, listen_on) =
                 (window.clone(), thinking.clone(), talk_list.clone(), state.clone(), entry.clone(), listen_on.clone());
-            let do_task = do_task.clone();
+            let (do_task, deliver) = (do_task.clone(), deliver.clone());
             // An async block: code that can pause at `.await` without freezing the window.
             glib::spawn_future_local(async move {
                 // Something to do, or something to answer? A guess from the words; Claude corrects a wrong one.
-                let mut is_order = region.is_none() && sounds_like_order(&question);
+                // With a Claude session in front, "run the tests" may be for that one: then Claude decides first.
+                let mut is_order = region.is_none() && near.is_none() && sounds_like_order(&question);
                 if !is_order {
                     // A follow-up: the screen may have changed since the last question ("I clicked it, now
                     // what?"), so look again. Our own window blinks out for a moment to stay off the picture.
@@ -949,10 +955,19 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     let screenshot = state.borrow().screenshot.clone();
                     let (words, earlier) = (question.clone(), context.clone());
                     // The slow part runs on another thread so the gears keep turning.
-                    let result = gtk::gio::spawn_blocking(move || answer_to(&words, &earlier, sum_up, screenshot.as_deref(), region))
+                    let in_session = near.is_some();
+                    let result = gtk::gio::spawn_blocking(move || answer_to(&words, &earlier, sum_up, in_session, screenshot.as_deref(), region))
                         .await
                         .unwrap_or_else(|_| Err("the question thread crashed".into()));
                     match result {
+                        Ok(answer) if answer.for_session && near.is_some() => {
+                            talk_list.append(&bubble("That's for Claude Code, so I'm typing it there.", false));
+                            thinking.set_visible(false);
+                            state.borrow_mut().busy = false;
+                            state.borrow_mut().follow_up = None;
+                            deliver(near, question, false);
+                            return;
+                        }
                         Ok(answer) if answer.needs_hands => is_order = true,
                         Ok(answer) => {
                             if answer.new_topic {
@@ -1044,13 +1059,6 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         open();
     }
     Rc::new(toggle)
-}
-
-/// If `text` starts with `word`, gives what comes after it: "Question, why?" and "question" give "why?".
-fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
-    let rest = text.get(word.len()..).filter(|_| text[..word.len()].eq_ignore_ascii_case(word))?;
-    let words = rest.trim_start_matches([' ', ',', ':', '.']);
-    (words.len() < rest.len() && !words.is_empty()).then_some(words) // "typed it" doesn't start with "type"
 }
 
 /// Sound bars, one per level (0 to 100), centered; a quiet one is a dot.
@@ -1185,9 +1193,9 @@ fn png_size(png: &[u8]) -> Option<(i32, i32)> {
     Some((number_at(16)?, number_at(20)?))
 }
 
-/// Screenshot of one screen, as PNG bytes.
+/// Screenshot of one screen, as PNG bytes. `-l 1`: hardly any squeezing, so the box opens 0.3 seconds sooner.
 fn grab(screen: &str) -> Option<Vec<u8>> {
-    let out = Command::new("grim").args(["-o", screen, "-"]).output().ok()?;
+    let out = Command::new("grim").args(["-l", "1", "-o", screen, "-"]).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -1254,18 +1262,20 @@ struct Answer {
     new_topic: bool,     // the question had nothing to do with the conversation before it
     needs_screen: bool,  // it can't answer without seeing the screen
     needs_hands: bool,   // it isn't a question but something to do
+    for_session: bool,   // it was meant for the Claude session in front
     summary: String,     // of the conversation, if we asked for one
 }
 
 /// Answer a question, sending a screenshot only when it's needed: they cost more than all the rest.
-fn answer_to(question: &str, context: &str, sum_up: bool, png: Option<&[u8]>, region: Option<Rect>) -> Result<Answer, String> {
-    if region.is_none() && !about_screen(question) {
-        let answer = ask(question, context, sum_up, None)?;
+/// `in_session`: a Claude session is in front, so Claude also says if the words were meant for that.
+fn answer_to(question: &str, context: &str, sum_up: bool, in_session: bool, png: Option<&[u8]>, region: Option<Rect>) -> Result<Answer, String> {
+    if region.is_none() && (!about_screen(question) || sounds_like_order(question)) {
+        let answer = ask(question, context, sum_up, in_session, None)?;
         if !answer.needs_screen {
             return Ok(answer);
         }
     }
-    ask(question, context, sum_up, Some(&Shot::take(png.ok_or("no screenshot")?, region, SHOT_WIDTH)?))
+    ask(question, context, sum_up, in_session, Some(&Shot::take(png.ok_or("no screenshot")?, region, SHOT_WIDTH)?))
 }
 
 /// The instructions for doing something on the desktop.
@@ -1326,13 +1336,16 @@ fn next_step(task: &str, context: &str, log: &[String], windows: &[Window], shot
 }
 
 /// The shape Claude's answer must have, as a JSON schema. Asks only for what's of use this time.
-fn schema(with_shot: bool, with_context: bool, sum_up: bool) -> serde_json::Value {
+fn schema(with_shot: bool, with_context: bool, sum_up: bool, in_session: bool) -> serde_json::Value {
     let mut fields = serde_json::json!({"reply": {"type": "string"}});
     if with_shot {
         fields["shapes"] = serde_json::json!({"type": "array", "items": {"type": "string"}});
     } else {
         fields["needs_screen"] = serde_json::json!({"type": "boolean"});
         fields["needs_hands"] = serde_json::json!({"type": "boolean"});
+    }
+    if in_session {
+        fields["for_session"] = serde_json::json!({"type": "boolean"});
     }
     if with_context {
         fields["new_topic"] = serde_json::json!({"type": "boolean",
@@ -1347,9 +1360,9 @@ fn schema(with_shot: bool, with_context: bool, sum_up: bool) -> serde_json::Valu
 }
 
 /// Answer a question, once.
-fn ask(question: &str, context: &str, sum_up: bool, shot: Option<&Shot>) -> Result<Answer, String> {
-    let schema = schema(shot.is_some(), !context.is_empty(), sum_up);
-    let answer = claude_says(&prompt(shot), &schema, &format!("{context}{question}"), shot)?;
+fn ask(question: &str, context: &str, sum_up: bool, in_session: bool, shot: Option<&Shot>) -> Result<Answer, String> {
+    let schema = schema(shot.is_some(), !context.is_empty(), sum_up, in_session);
+    let answer = claude_says(&(prompt(shot) + if in_session { IN_SESSION } else { "" }), &schema, &format!("{context}{question}"), shot)?;
     let text = |name: &str| answer[name].as_str().unwrap_or_default().to_string();
     Ok(Answer {
         reply: text("reply"),
@@ -1363,6 +1376,7 @@ fn ask(question: &str, context: &str, sum_up: bool, shot: Option<&Shot>) -> Resu
         new_topic: answer["new_topic"] == true,
         needs_screen: answer["needs_screen"] == true,
         needs_hands: answer["needs_hands"] == true,
+        for_session: answer["for_session"] == true,
         summary: text("summary"),
     })
 }
@@ -1450,17 +1464,30 @@ mod tests {
     #[test]
     fn asks_only_for_what_is_needed() {
         let names = |schema: serde_json::Value| schema["required"].to_string();
-        assert_eq!(names(schema(false, false, false)), r#"["needs_hands","needs_screen","reply"]"#);
-        assert_eq!(names(schema(true, true, true)), r#"["new_topic","reply","shapes","summary"]"#);
+        assert_eq!(names(schema(false, false, false, false)), r#"["needs_hands","needs_screen","reply"]"#);
+        assert_eq!(names(schema(false, false, false, true)), r#"["for_session","needs_hands","needs_screen","reply"]"#);
+        assert_eq!(names(schema(true, true, true, false)), r#"["new_topic","reply","shapes","summary"]"#);
     }
 
+    /// Asks the real Claude (about 25,000 tokens in all): cargo test -- --ignored
     #[test]
-    fn finds_what_comes_after_a_word() {
-        assert_eq!(after_word("Question, why?", "question"), Some("why?"));
-        assert_eq!(after_word("type hello there", "type"), Some("hello there"));
-        assert_eq!(after_word("typed it", "type"), None);
-        assert_eq!(after_word("type", "type"), None);
-        assert_eq!(after_word("é", "type"), None); // shorter, and not plain letters: no panic
+    #[ignore]
+    fn claude_knows_who_is_meant() {
+        let for_session = ["run the tests again", "commit the changes and push", "fix the failing test", "yes, go with the second option",
+            "add a dark mode to the settings page", "rename that function to load config"];
+        let for_voks = ["what time is it in Tokyo?", "open Blender", "why are you so slow today?", "what does Claude Code mean by a worktree?",
+            "scroll down", "what is on my screen?", "how do I boil an egg?", "play some music", "you typed that in the wrong place",
+            "what do you think I should have for dinner?", "can you hear me?", "remind me what we talked about"];
+        let asked: Vec<_> = for_session.iter().map(|words| (*words, true)).chain(for_voks.iter().map(|words| (*words, false))).collect();
+        let mut wrong = vec![];
+        for some in asked.chunks(6) {
+            let running: Vec<_> = some.iter().map(|&(words, expected)| std::thread::spawn(move || {
+                let answer = ask(words, "", false, true, None).unwrap_or_else(|problem| panic!("{words}: {problem}"));
+                (answer.for_session != expected).then(|| format!("{words} -> {} ({})", answer.for_session, answer.reply))
+            })).collect();
+            wrong.extend(running.into_iter().filter_map(|asking| asking.join().unwrap()));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
