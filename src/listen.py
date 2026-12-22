@@ -14,7 +14,8 @@
 #   dismiss         they don't need us any more: "never mind", "close", "no thanks"
 #   problem <text>  something is wrong
 #
-# voks can send three orders on file descriptor 3: "finish" (that was the whole message), "forget"
+# voks can send four orders on file descriptor 3: "short" (one sentence is all: a yes, a no, a stop),
+# "finish" (that was the whole message), "forget"
 # (drop it) and "more" (it just answered: a follow-up may come, without the name). When voks is gone that pipe closes, and this stops too, so the microphone is never left on.
 #
 # Everything happens on this machine, in memory: no sound is saved or sent anywhere.
@@ -140,7 +141,8 @@ class Listener:
         self.before = deque(maxlen=BEFORE)
         self.next_message(taking=dictating)
 
-    def next_message(self, taking=False, wait=GIVE_UP):
+    def next_message(self, taking=False, wait=GIVE_UP, short=False):
+        self.short = short  # is one sentence all we want?
         self.taking = taking  # taking down a message now, or only waiting for the name?
         self.named = False  # does the current sentence start with the name?
         self.wait = wait  # how much quiet to allow
@@ -180,7 +182,7 @@ class Listener:
 
     def show(self):
         """Show the words so far, in the middle of a sentence. Called whenever there's time for it."""
-        if self.taking and self.said and self.fresh >= REFRESH:
+        if self.taking and not self.short and self.said and self.fresh >= REFRESH:
             self.fresh = 0
             self.say_words("typed", [*self.sentences, self.words(quick=True)])
 
@@ -219,6 +221,10 @@ class Listener:
         self.named = False
         if not text:
             return  # only the name so far: the question may still come
+        if self.short:
+            self.say_words("ask", [text])
+            self.next_message()
+            return
         self.sentences.append(text)
         self.wait = SEND_SOON if SOUNDS_DONE.search(text) else SEND
         everything = "\n".join(self.sentences)  # a new line marks each pause
@@ -351,6 +357,8 @@ def main(way, off_switch):
             listener.next_message()
         elif item == "more":
             listener.next_message(taking=True, wait=WAIT_MORE)
+        elif item == "short":
+            listener.next_message(taking=True, short=True)
         elif item == "stopped":
             say("problem the microphone stopped")
             break
@@ -448,6 +456,8 @@ def check():
         for piece in pieces:
             if piece == "FINISH":
                 listener.finish()
+            elif piece == "SHORT":
+                listener.next_message(taking=True, short=True)
             elif piece == "MORE":
                 listener.next_message(taking=True, wait=WAIT_MORE)
             else:
@@ -478,6 +488,9 @@ def check():
     # dictation needs no name, and Space ends it, even in the middle of a sentence
     assert run("open", "it", *quiet, "now", "FINISH", dictating=True) == ["typed open it", "ask open it now"]
     assert run(*quiet, "FINISH", dictating=True) == ["nothing"]
+    # a yes or a stop comes back at once, whatever it is
+    assert run("SHORT", "Go", "ahead.", *quiet) == ["ask Go ahead."]
+    assert run("SHORT", "Stop!", *quiet, "SHORT", "Never", "mind.", *quiet) == ["ask Stop!", "ask Never mind."]
     # after a message it waits for the name again
     assert run("Hi", "FINISH", "what", "now", *quiet, dictating=True) == ["ask Hi"]
     # …unless it just answered: then a follow-up needs no name, but it doesn't wait forever

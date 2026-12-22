@@ -5,6 +5,8 @@
 //! Screen coordinates: x counts pixels from the left edge, y counts pixels down from the top.
 
 pub mod chat;
+pub mod hands;
+pub mod pointer;
 pub mod session;
 pub mod voice;
 

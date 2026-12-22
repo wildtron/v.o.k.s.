@@ -7,6 +7,9 @@ Two small Rust programs that let Claude help you on screen.
 - **`voks`**: a floating chat with Claude that you talk to or type in. Press **Mod+/** or say **"Hey Voks"**.
   It sits in the corner with the conversation so far; click any other window to go on working next to it, and
   **Esc** closes it. Say **"new Voks"** (or click +) for a new conversation; it also notices a new subject by itself.
+  Tell it to **do** something ("open Blender", "scroll down", "type Bob in the name field and click OK") and it does,
+  in small steps, looking at the screen in between. It asks before risky steps: say, type or click yes or no.
+  Say **"stop"** to halt it.
   Or say **"Hey Voks"** and just talk. The window you're in decides where your words go: a Claude Code session
   gets them typed in and sent, a terminal gets them typed (you press Enter), anywhere else it's a question for voks.
   "Hey Voks, **type** …" types into any other window; "Hey Voks, **question** …" asks voks even from a Claude session.
@@ -45,6 +48,8 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/voks.rs`.
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
 | `src/bin/voks.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
 | `src/voice.rs` | `Ears`: a running listen.py, and the few orders it understands. `#[derive(Clone, PartialEq)]` on a struct with a GTK object in it: cheap handles you can compare. |
+| `src/hands.rs` | `enum Action`: everything voks can do. `needs_ok()`: what it always asks about first. `off_limits()`: where it never acts. |
+| `src/pointer.rs` | Clicking and scrolling with a "virtual pointer": a small Wayland program of its own. |
 | `src/chat.rs` | `Chat`: the conversation, and which part of it Claude needs to see again. All plain logic, so it's easy to test. |
 | `src/session.rs` | Finds the Claude session or terminal in the window you're in and types there. It never types while Claude is asking a question, because that would answer it. |
 | `src/listen.py` | Speech to text. `called()`: was that meant for voks? `finished()`: was that the end of the message? `Listener` follows the sound piece by piece. |
@@ -64,6 +69,10 @@ Things worth knowing:
 - **Regions:** `voks --region` runs `slurp`, saves the pick to `/run/user/<uid>/voks.region`,
   then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
   `to_screen()` scales them and shifts them by where the crop starts.
+- **Doing things:** Claude only suggests actions from a short list; voks's own code decides. Running a command, closing a
+  window, Delete, and Enter in a terminal *always* wait for your yes, and so does anything Claude calls risky (sending,
+  buying, deleting…). It never clicks or types on a screen that shows a work window. Each look at the screen while
+  doing something costs about 2,500 tokens.
 - **Conversations:** every question is a fresh `claude` run, so voks sends the current conversation along. Claude says in
   its answer if the question was about something new; then the older part isn't sent any more. Once a conversation
   is long (about 1,000 tokens), Claude sums it up along with an answer, and the summary goes instead. You can read

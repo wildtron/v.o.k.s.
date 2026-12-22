@@ -75,6 +75,11 @@ impl Ears {
         self.order("more\n");
     }
 
+    /// Listen for a short answer, like "yes" or "stop": it comes back as "ask" right after it's said.
+    pub fn short_answer(&self) {
+        self.order("short\n");
+    }
+
     fn order(&self, order: &str) {
         if let Some(input) = self.process.stdin_pipe() {
             // If this fails, listen.py is gone already, and there's nobody left to tell.

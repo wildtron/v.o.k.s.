@@ -128,9 +128,85 @@ pub fn about_screen(question: &str) -> bool {
         .any(|word| HINTS.contains(&word))
 }
 
+/// Does it sound like something to do rather than to answer? Only a first guess, to save a call:
+/// Claude says so if it's wrong.
+pub fn sounds_like_order(text: &str) -> bool {
+    const ORDERS: [&str; 34] = [
+        "open", "close", "launch", "start", "run", "click", "press", "type", "scroll", "move", "switch", "go", "bring", "play",
+        "pause", "stop", "mute", "unmute", "minimize", "maximize", "search", "find", "put", "drag", "select", "copy", "paste",
+        "save", "send", "delete", "turn", "set", "focus", "quit",
+    ];
+    // Skip the polite part: "can you please open…", "okay, now click…"
+    const POLITE: [&str; 21] = [
+        "can", "could", "would", "will", "you", "please", "okay", "ok", "now", "then", "and", "so", "just", "voks", "vox", "hey",
+        "i", "want", "need", "to", "go",
+    ];
+    let lower = text.to_lowercase();
+    let mut words = lower.split(|letter: char| !letter.is_alphanumeric()).filter(|word| !word.is_empty()).peekable();
+    while let Some(word) = words.next() {
+        if ORDERS.contains(&word) && !(word == "go" && words.peek().is_some_and(|next| ORDERS.contains(next))) {
+            return true;
+        }
+        if !POLITE.contains(&word) {
+            return false;
+        }
+    }
+    false
+}
+
+/// A yes or a no, in any of the usual ways; None if it's neither. Unclear counts as neither, never as yes.
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    const YES: [&str; 17] = [
+        "yes", "yeah", "yep", "yup", "sure", "okay", "ok", "go ahead", "do it", "go for it", "of course", "please do", "you may",
+        "you can", "correct", "right", "proceed",
+    ];
+    const NO: [&str; 14] = [
+        "no", "nope", "nah", "don't", "do not", "stop", "cancel", "never mind", "nevermind", "wait", "not", "halt", "forget it", "close",
+    ];
+    let words: String = text
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .split(|letter: char| !letter.is_alphanumeric() && letter != '\'')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let says = |ways: &[&str]| ways.iter().any(|way| format!(" {words} ").contains(&format!(" {way} ")));
+    // A no anywhere wins: "yes, no wait, don't".
+    if says(&NO) {
+        Some(false)
+    } else if says(&YES) && words.split(' ').count() <= 6 {
+        Some(true) // short, so it's an answer and not a story with a "yes" in it
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_orders_from_questions() {
+        for order in ["Open Blender", "Can you please click the save button?", "Okay, now go to YouTube", "I want you to close that window"] {
+            assert!(sounds_like_order(order), "{order}");
+        }
+        for question in ["What is open?", "How do I close this?", "Can you explain this?", "Why did it stop?", ""] {
+            assert!(!sounds_like_order(question), "{question}");
+        }
+    }
+
+    #[test]
+    fn hears_yes_and_no() {
+        for yes in ["Yes.", "yeah, go ahead", "Okay do it", "Sure!"] {
+            assert_eq!(yes_or_no(yes), Some(true), "{yes}");
+        }
+        for no in ["No.", "Stop!", "yes, no wait", "Don\u{2019}t do it", "never mind", "okay, stop"] {
+            assert_eq!(yes_or_no(no), Some(false), "{no}");
+        }
+        for neither in ["", "the weather is nice", "I told him yes because he asked me about the dinner", "yesterday"] {
+            assert_eq!(yes_or_no(neither), None, "{neither}");
+        }
+    }
 
     #[test]
     fn sends_only_the_current_conversation() {
