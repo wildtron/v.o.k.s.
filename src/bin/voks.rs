@@ -1,7 +1,7 @@
-//! voks (V.O.K.S., "very open knowledge screener"): a Spotlight-style ask box. Press Mod+/ (niri runs `voks --toggle`), type a
-//! question about anything, press Enter. The bar morphs into a small "Thinking" pill with turning
-//! gears, then grows back with the answer. If the answer points at something on screen, `ink`
-//! circles it. Esc or Mod+/ closes the box.
+//! voks (V.O.K.S., "very open knowledge screener"): a floating chat with Claude that you can talk to.
+//! Press Mod+/ (niri runs `voks --toggle`) or say "Hey Voks", ask, and the answer comes, with the
+//! conversation so far above it. If the answer points at something on screen, `ink` circles it.
+//! Click any other window to go on working next to it; Esc or Mod+/ closes it.
 //!
 //! To talk instead of type, tap Space in the empty box (or click the microphone). Your words show up
 //! as you speak. Say "okay, that's all" (or tap Space again) to send; Esc cancels. See src/voice.rs.
@@ -18,8 +18,9 @@
 //! Say "Hey Voks" (or "Voks, …") and it opens by itself and takes down your question the same way. Listening
 //! happens on this machine only (src/listen.py); Claude is asked only once there's a question.
 //!
-//! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
-//! no tools, no thinking and one shrunk screenshot, about 2,100 tokens.
+//! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt, no
+//! tools, no thinking, the current conversation (src/chat.rs) and, only when the question needs it,
+//! one shrunk screenshot. That's about 1,100 tokens, or 1,800 with the screenshot.
 //!
 //! How the pieces fit: GTK runs an *event loop*. `build()` makes the windows once and hooks up
 //! closures ("when Enter is pressed, do this"); after that, GTK calls them as things happen.
@@ -33,9 +34,10 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
+use voks::chat::{about_screen, wants_new_chat, Chat};
 use voks::session::{focused_place, type_anywhere, type_into, Place};
 use voks::voice::{enough_words, off_switch, toggle_mute, Ears, Listen};
-use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
+use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, state_file, to_screen};
 use voks::{Rect, ACCENT, BLACK};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -43,56 +45,64 @@ use std::f64::consts::PI;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MODEL: &str = "sonnet";
 const SHOT_WIDTH: u32 = 960; // screenshot width sent: keeps pointing accurate at ~700 image tokens
-const HISTORY: usize = 20; // at most this many earlier questions and answers are sent along, for follow-ups
-const NEW_TALK: Duration = Duration::from_secs(10 * 60); // after this long without a question, start afresh
-const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
+const EASE_MS: u32 = 200; // how fast the words being said slide in and out
+const TALLEST: i32 = 560; // the conversation grows to this height, then it scrolls
+const SHOWN: usize = 40; // how many earlier questions the window shows when it starts
 const APP_ID: &str = "gdn.sjf.Voks"; // one copy per login: running it again pokes that copy
 const BARS: usize = 14; // how many sound bars show while you talk
 const REGION_FILE: &str = "voks.region"; // `--region` leaves the outlined part here for the running copy
-const HINT: &str = "Ask anything… or tap Space to talk"; // shown in the empty box
+const HINT: &str = "Ask, or tap Space to talk"; // shown in the empty box
 const LISTENING: &str = "Listening… say \"that's all\" to send"; // …and while you talk,
-const TO_CLAUDE: &str = "To Claude Code… say \"that's all\" to send"; // depending on where it goes
+const TO_CLAUDE: &str = "To Claude Code… say \"that's all\""; // depending on where it goes
 const TO_TERMINAL: &str = "To the terminal… say \"that's all\""; // (typed, but Enter is up to you)
-const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
+const NOTE_TOP: i32 = 160; // how far down a note goes, like "To Claude Code…"
 
 const CSS: &str = "
 window { background: transparent; }
-.panel { background: rgba(28,30,38,.96); border-radius: 26px; padding: 12px 18px;
-         margin: 70px; /* room for the whole shadow: margin > offset + blur */
-         border: 1px solid rgba(255,255,255,.12); box-shadow: 0 10px 36px rgba(0,0,0,.38);
-         min-width: 760px; opacity: 1;
-         /* Mac-like easing: quick start, soft landing, a touch of overshoot */
-         transition: min-width 420ms cubic-bezier(.2,.9,.25,1.12), border-radius 420ms ease,
-                     padding 420ms ease, opacity 200ms ease-out; }
-.panel.thinking { min-width: 230px; border-radius: 30px; padding: 10px 22px; }
+.panel { background: rgba(28,30,38,.96); border-radius: 22px; padding: 10px 14px;
+         margin: 40px; /* room for the whole shadow: margin > offset + blur */
+         border: 1px solid rgba(255,255,255,.12); box-shadow: 0 8px 28px rgba(0,0,0,.38);
+         min-width: 480px; opacity: 1; transition: opacity 200ms ease-out; }
 .panel.hidden { opacity: 0; }
-.panel entry { font-size: 26px; min-height: 52px; background: transparent; border: none;
-               box-shadow: none; outline: none; color: #fff; }
 .panel.listening { border-color: rgb(217,120,87); } /* the microphone is on: ACCENT, in lib.rs */
 .panel.listening entry image.right { color: rgb(217,120,87); }
-.think { color: #d8d8e0; font-size: 20px; animation: pulse 1.4s ease-in-out infinite; }
+.title { color: #9a9aa6; font-size: 14px; font-weight: bold; }
+.panel button { min-width: 34px; min-height: 34px; padding: 0; background: transparent; border: none; box-shadow: none; color: #9a9aa6; }
+.panel button:hover { background: rgba(255,255,255,.1); color: #fff; }
+.panel entry { font-size: 19px; min-height: 44px; background: transparent; border: none;
+               box-shadow: none; outline: none; color: #fff; }
+.said { font-size: 17px; border-radius: 16px; padding: 8px 13px; color: #ececf1; }
+.said.me { background: rgb(150,78,54); margin-left: 50px; }
+.said.voks { background: rgba(255,255,255,.08); margin-right: 50px; }
+.divider { color: #7d7d88; font-size: 13px; margin: 8px 0 2px; }
+.think { color: #d8d8e0; font-size: 16px; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0% { opacity: .45; } 50% { opacity: 1; } 100% { opacity: .45; } }
-.reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
+.reply { color: #c9c9d3; font-size: 17px; font-style: italic; margin: 6px 6px 2px; }
 ";
 
-/// The instructions Claude gets before every question.
-fn prompt(shot_width: u32, of_region: bool) -> String {
-    let what = if of_region {
+/// The instructions Claude gets before every question. `shot` is the screenshot that goes along, if any.
+fn prompt(shot: Option<&Shot>) -> String {
+    let start = "You are Voks, a helpful assistant answering any question, on any topic. Earlier questions and
+answers, if any, come first: a short question is likely a follow-up.
+Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.";
+    let Some(shot) = shot else {
+        return format!("{start}\nYou can't see the user's screen now. If you need to see it to answer, set needs_screen and leave reply empty.");
+    };
+    let what = if shot.of_region {
         "the part of the user's screen they outlined (their question is most likely about it)"
     } else {
         "the user's screen"
     };
     format!(
-        "You are a helpful assistant answering any question, on any topic. You also get a {shot_width}px-wide
-screenshot of {what}: use it only when the question is about something on screen.
-Earlier questions and answers, if any, are the same conversation: a short question is likely a follow-up.
-Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.
+        "{start}
+You also get a {}px-wide screenshot of {what}: use it only when the question is about something on screen.
 When pointing helps, add shapes in screenshot pixels: circle:X,Y,R:label | box:X1,Y1,X2,Y2:label |
-arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
+arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty.",
+        shot.width
     )
 }
 
@@ -159,8 +169,7 @@ struct State {
     screen: String,                 // which screen the box is on, like "DP-4"
     screenshot: Option<Vec<u8>>,    // PNG taken when the box opened
     busy: bool,                     // waiting for an answer
-    history: Vec<(String, String)>, // this conversation so far: (question, answer) pairs
-    last_answer: Option<Instant>,   // when the last answer came
+    chat: Chat,                     // everything asked and answered
     asked_about_shot: bool,         // the screenshot was used already: the screen may look different now
     follow_up: Option<Ears>,        // the question came by "Hey Voks": listen for a follow-up after the answer
     region: Option<Rect>,           // the outlined part of the screen, if any
@@ -181,8 +190,6 @@ struct Message {
 fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc<dyn Fn()> {
     let window = gtk::ApplicationWindow::new(app);
     make_overlay(&window);
-    window.set_anchor(Edge::Top, true); // top only: centered left-right, like Spotlight
-    window.set_margin(Edge::Top, BOX_TOP);
     voks::add_css(CSS);
 
     let first = pinned.clone().or_else(focused_screen).unwrap_or_else(|| "DP-4".into());
@@ -191,8 +198,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         screen: first,
         screenshot: None,
         busy: false,
-        history: vec![],
-        last_answer: None,
+        chat: Chat::load(state_file("voks-chat.jsonl")),
         asked_about_shot: false,
         follow_up: None,
         region: None,
@@ -225,10 +231,9 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         }
     });
 
-    // The widgets: a bar that swaps between the text entry and the "Thinking" pill,
-    // and an answer that slides down under it.
+    // The widgets, from top to bottom: a title with two buttons, the conversation, the turning gears
+    // while Claude thinks, the words you're saying, and the box to type in.
     let entry = gtk::Entry::builder().placeholder_text(HINT).hexpand(true).build();
-    entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
     entry.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("audio-input-microphone-symbolic"));
     entry.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Talk instead of typing (Space)"));
     let gears = gtk::DrawingArea::builder().content_width(58).content_height(40).build();
@@ -264,38 +269,82 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     ask_row.append(&bars);
     let label = gtk::Label::new(Some("Thinking…"));
     label.add_css_class("think");
-    let thinking = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    let thinking = gtk::Box::builder().spacing(10).visible(false).build();
     thinking.append(&gears);
     thinking.append(&label);
-    // A Stack shows one of its children at a time: the entry ("ask") or the pill ("think").
-    let bar = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .transition_duration(220)
-        .interpolate_size(true)
-        .hhomogeneous(false)
-        .build();
-    bar.add_named(&ask_row, Some("ask"));
-    bar.add_named(&thinking, Some("think"));
-    let reply = gtk::Label::builder().wrap(true).xalign(0.0).max_width_chars(64).build();
+    let reply = gtk::Label::builder().wrap(true).xalign(0.0).max_width_chars(48).build();
     reply.add_css_class("reply");
-    // A Revealer slides its child in and out: here, the answer under the bar.
+    // A Revealer slides its child in and out: here, the words being said, or a short note.
     let answer = gtk::Revealer::builder()
-        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
         .transition_duration(EASE_MS)
         .child(&reply)
         .build();
-    let panel = gtk::Box::builder().orientation(gtk::Orientation::Vertical).halign(gtk::Align::Center).build();
+
+    let title = gtk::Label::builder().label("V.O.K.S.").hexpand(true).xalign(0.0).build();
+    title.add_css_class("title");
+    let icon_button = |icon: &str, tip: &str| {
+        gtk::Button::builder().icon_name(icon).tooltip_text(tip).focusable(false).build()
+    };
+    let new_button = icon_button("list-add-symbolic", "New conversation (or say \"new Voks\")");
+    let close_button = icon_button("window-close-symbolic", "Close (Esc)");
+    let header = gtk::Box::builder().spacing(4).build();
+    header.append(&title);
+    header.append(&new_button);
+    header.append(&close_button);
+
+    let talk_list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).valign(gtk::Align::End).build();
+    let talk_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&talk_list).build();
+    // Whenever something is added: grow to fit the conversation, up to a point, and scroll down to it.
+    talk_scroll.vadjustment().connect_changed({
+        let talk_scroll = talk_scroll.clone();
+        move |_| {
+            let talk_scroll = talk_scroll.clone();
+            // "idle" = as soon as GTK is done measuring; changing sizes in the middle of that is ignored.
+            glib::idle_add_local_once(move || {
+                let scroll = talk_scroll.vadjustment();
+                talk_scroll.set_min_content_height((scroll.upper() as i32).min(TALLEST));
+                scroll.set_value(scroll.upper() - scroll.page_size());
+            });
+        }
+    });
+    {
+        let chat = &state.borrow().chat;
+        for turn in chat.turns.iter().skip(chat.turns.len().saturating_sub(SHOWN)) {
+            if turn.fresh && talk_list.first_child().is_some() {
+                talk_list.append(&divider());
+            }
+            talk_list.append(&bubble(&turn.question, true));
+            talk_list.append(&bubble(&turn.answer, false));
+        }
+    }
+
+    let panel = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).halign(gtk::Align::Center).build();
     panel.add_css_class("panel");
-    panel.append(&bar);
-    panel.append(&answer);
+    for part in [header.upcast_ref::<gtk::Widget>(), talk_scroll.upcast_ref(), thinking.upcast_ref(), answer.upcast_ref(), ask_row.upcast_ref()] {
+        panel.append(part);
+    }
     window.set_child(Some(&panel));
+    // Two looks: the whole chat in a bottom corner, or only the box as a note near the top.
+    let show_chat = {
+        let (window, header, talk_scroll) = (window.clone(), header.clone(), talk_scroll.clone());
+        move |chat: bool, on_left: bool| {
+            header.set_visible(chat);
+            talk_scroll.set_visible(chat);
+            window.set_anchor(Edge::Bottom, chat);
+            window.set_anchor(Edge::Right, chat && !on_left);
+            window.set_anchor(Edge::Left, chat && on_left);
+            window.set_anchor(Edge::Top, !chat);
+            window.set_margin(Edge::Top, if chat { 0 } else { NOTE_TOP });
+        }
+    };
 
     // Open: screenshot first (so the box never hides what you ask about), then fade in.
     // Each closure below starts with a line of clones: its own handles to the widgets it uses.
     let open = {
         let (window, panel, entry, state, pinned) =
             (window.clone(), panel.clone(), entry.clone(), state.clone(), pinned.clone());
-        let (veil, veil_canvas) = (veil.clone(), veil_canvas.clone());
+        let (veil, veil_canvas, show_chat) = (veil.clone(), veil_canvas.clone(), show_chat.clone());
         move || {
             // `--region` left an outlined part of a screen: open there, and dim the rest.
             // The file is used once, then removed, so a later Mod+/ asks about the whole screen.
@@ -316,8 +365,9 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             state.borrow_mut().screenshot = grab(&screen); // before the veil and the box show up
             state.borrow_mut().asked_about_shot = false;
             state.borrow_mut().region = picked.map(|(_, region)| region);
-            let screen_height = state.borrow().screenshot.as_deref().and_then(png_size).map_or(1440, |(_, height)| height);
-            window.set_margin(Edge::Top, box_top(state.borrow().region, screen_height));
+            let screen_width = state.borrow().screenshot.as_deref().and_then(png_size).map_or(2560, |(width, _)| width);
+            let on_left = state.borrow().region.is_some_and(|region| goes_left(region, screen_width as f64));
+            show_chat(true, on_left);
             window.set_visible(false); // shown again after the veil, so the box stays on top of it
             if state.borrow().region.is_some() {
                 put_on_screen(&veil, &screen);
@@ -327,7 +377,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 veil.set_visible(false);
             }
             panel.add_css_class("hidden");
-            window.set_keyboard_mode(KeyboardMode::Exclusive); // type right away
+            // "On demand": it gets the keyboard when it opens, and gives it back when you click elsewhere.
+            window.set_keyboard_mode(KeyboardMode::OnDemand);
             window.set_visible(true);
             // One frame later, drop "hidden" so the CSS fades the box in.
             let fading_in = panel.clone();
@@ -335,7 +386,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             entry.grab_focus();
         }
     };
-    // Show something under the bar: an answer, a problem, or the words being said.
+    // Show something above the box: a problem, or the words being said.
     let tell = {
         let (answer, reply) = (answer.clone(), reply.clone());
         move |text: &str| {
@@ -415,14 +466,14 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     };
     // Show the box as a note only: the keyboard stays with the window you're in.
     let open_note = {
-        let (window, panel, veil) = (window.clone(), panel.clone(), veil.clone());
+        let (window, panel, veil, show_chat) = (window.clone(), panel.clone(), veil.clone(), show_chat.clone());
         move || {
             window.set_visible(false);
             veil.set_visible(false);
             if let Some(screen) = focused_screen() {
                 put_on_screen(&window, &screen);
             }
-            window.set_margin(Edge::Top, BOX_TOP);
+            show_chat(false, false);
             window.set_keyboard_mode(KeyboardMode::None);
             window.set_visible(true);
             panel.remove_css_class("hidden");
@@ -432,8 +483,10 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     let deliver = {
         let (open_note, close, tell, panel, window) =
             (open_note.clone(), close.clone(), tell.clone(), panel.clone(), window.clone());
-        move |place: Option<Place>, words: String| {
-            close();
+        move |place: Option<Place>, words: String, keep_open: bool| {
+            if !keep_open {
+                close();
+            }
             let (open_note, close, tell, panel, window) =
                 (open_note.clone(), close.clone(), tell.clone(), panel.clone(), window.clone());
             glib::spawn_future_local(async move {
@@ -445,7 +498,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 });
                 let Err(problem) = result.await.unwrap_or_else(|_| Err("typing crashed".into())) else { return };
                 if window.is_visible() && !panel.has_css_class("hidden") {
-                    return; // the box is in use again: don't write over it
+                    tell(&format!("{problem}:\n{words}")); // the chat is open: say it there
+                    return;
                 }
                 open_note();
                 tell(&format!("{problem}:\n{words}"));
@@ -469,13 +523,14 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     ears.forget(); // already answering or listening
                     return;
                 }
-                // (A note, like "I didn't type this", doesn't count as the box being open.)
+                // (A note, like "I didn't type this", doesn't count as the chat being open.)
                 let opened = !window.is_visible()
                     || panel.has_css_class("hidden")
                     || window.keyboard_mode() == KeyboardMode::None;
                 // The window you're in decides: a Claude session or a terminal gets your words typed in,
-                // anywhere else (or with the box already open) it's a question for voks.
-                let place = if opened { focused_place() } else { None };
+                // anywhere else, the chat itself included, it's a question for voks. So is "new Voks".
+                let in_chat = !opened && window.is_active();
+                let place = if in_chat || words == "new" { None } else { focused_place() };
                 let hint = match &place {
                     Some(Place::Claude(_)) => TO_CLAUDE,
                     _ if words == "claude" => {
@@ -486,7 +541,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     None => LISTENING,
                 };
                 match &place {
-                    Some(_) => open_note(),
+                    Some(_) if opened => open_note(),
+                    Some(_) => {} // the chat is open next to it: its box shows the words just as well
                     None if opened => open(),
                     None => {}
                 }
@@ -507,7 +563,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 if let Some(message) = &mut state.borrow_mut().message {
                     message.typed = true;
                 }
-                tell(words); // under the bar, where there's room to see all of it
+                tell(words); // above the box, where there's room to see all of it
                 return;
             }
             let Some(message) = message_over() else { return };
@@ -517,14 +573,14 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             let to_type = after_word(words, "type").filter(|_| message.by_name && message.place.is_none());
             match (event, &message.place, to_type) {
                 ("ask", Some(_), _) if question.is_none() => {
-                    deliver(message.place, words.to_string());
+                    deliver(message.place, words.to_string(), !message.opened);
                     return;
                 }
                 ("ask", None, Some(to_type)) => {
-                    deliver(None, to_type.to_string());
+                    deliver(None, to_type.to_string(), false);
                     return;
                 }
-                ("ask", Some(_), _) => open(), // the real box, with the keyboard and a screenshot
+                ("ask", Some(_), _) if message.opened => open(), // the whole chat, with the keyboard and a screenshot
                 _ => {}
             }
             let words = question.filter(|_| message.place.is_some()).unwrap_or(words);
@@ -609,37 +665,69 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         }
     });
 
-    // Enter: morph the bar into the Thinking pill, ask in the background, then morph back.
-    {
-        let (window, panel, bar, answer, reply, state) =
-            (window.clone(), panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone());
-        let show_listening = show_listening.clone();
-        entry.connect_activate(move |entry| {
-            let question = entry.text().trim().to_string();
-            if question.is_empty() || state.borrow().busy {
-                return;
+    // After an answer to a spoken question, a follow-up can be spoken right away, without "Hey Voks".
+    let listen_on = {
+        let (window, panel, state) = (window.clone(), panel.clone(), state.clone());
+        move || {
+            let ears = state.borrow_mut().follow_up.take();
+            if let Some(ears) = ears.filter(|_| window.is_visible() && !panel.has_css_class("hidden")) {
+                ears.more();
+                state.borrow_mut().message =
+                    Some(Message { place: None, ears, by_name: true, opened: false, typed: false, finishing: false });
+                show_listening("Anything else? I'm listening…");
             }
-            state.borrow_mut().busy = true;
-            if state.borrow().last_answer.is_some_and(|when| when.elapsed() > NEW_TALK) {
-                state.borrow_mut().history.clear(); // that was another conversation
+        }
+    };
+    // The next question starts a new conversation.
+    let start_over = {
+        let (state, talk_list, entry, tell) = (state.clone(), talk_list.clone(), entry.clone(), tell.clone());
+        move || {
+            state.borrow_mut().chat.start_over();
+            if talk_list.last_child().is_some_and(|last| !last.has_css_class("divider")) {
+                talk_list.append(&divider());
+            }
+            tell("New conversation. What's up?");
+            entry.grab_focus();
+        }
+    };
+    // Enter: show the question, ask in the background, then show the answer.
+    {
+        let (window, thinking, answer, talk_list, state, start_over) = (
+            window.clone(), thinking.clone(), answer.clone(), talk_list.clone(), state.clone(), start_over.clone(),
+        );
+        entry.connect_activate(move |entry| {
+            let text = entry.text().trim().to_string();
+            if text.is_empty() || state.borrow().busy {
+                return;
             }
             entry.set_text("");
             answer.set_reveal_child(false);
-            bar.set_visible_child_name("think");
-            panel.add_css_class("thinking");
+            // "New voks, what's this?" starts over with "what's this?".
+            let new_chat = wants_new_chat(&text);
+            if new_chat.is_some() {
+                start_over();
+            }
+            let question = new_chat.unwrap_or(&text).to_string();
+            if question.is_empty() {
+                listen_on(); // only "new voks" so far
+                return;
+            }
+            answer.set_reveal_child(false);
+            state.borrow_mut().busy = true;
+            let asked = bubble(&question, true);
+            talk_list.append(&asked);
+            thinking.set_visible(true);
             // Copy out what the question needs, so the other thread doesn't touch `state`.
-            let (screen, history, region) = {
+            let (screen, region, context, sum_up) = {
                 let now = state.borrow();
-                (now.screen.clone(), now.history.clone(), now.region)
+                (now.screen.clone(), now.region, now.chat.context(), now.chat.is_long())
             };
-            let window = window.clone();
-            let (panel, bar, answer, reply, state, entry) =
-                (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone(), entry.clone());
+            let (window, thinking, talk_list, state, entry, listen_on) =
+                (window.clone(), thinking.clone(), talk_list.clone(), state.clone(), entry.clone(), listen_on.clone());
             // An async block: code that can pause at `.await` without freezing the window.
-            let show_listening = show_listening.clone();
             glib::spawn_future_local(async move {
                 // A follow-up: the screen may have changed since the last question ("I clicked it, now
-                // what?"), so look again. Our own box blinks out for a moment to stay off the picture.
+                // what?"), so look again. Our own window blinks out for a moment to stay off the picture.
                 if state.borrow().asked_about_shot {
                     window.set_opacity(0.0);
                     glib::timeout_future(Duration::from_millis(60)).await;
@@ -649,42 +737,35 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 }
                 state.borrow_mut().asked_about_shot = true;
                 let screenshot = state.borrow().screenshot.clone();
-                let asked = question.clone();
-                // The slow part runs on another thread so the animation keeps going.
-                let result = gtk::gio::spawn_blocking(move || ask(&asked, &history, screenshot.as_deref(), region))
+                let words = question.clone();
+                // The slow part runs on another thread so the gears keep turning.
+                let result = gtk::gio::spawn_blocking(move || answer_to(&words, &context, sum_up, screenshot.as_deref(), region))
                     .await
                     .unwrap_or_else(|_| Err("the question thread crashed".into()));
-                let text = match result {
-                    Ok((text, shapes)) => {
-                        if !shapes.is_empty() {
-                            draw_on_screen(&screen, &shapes);
+                thinking.set_visible(false);
+                match result {
+                    Ok(answer) => {
+                        if answer.new_topic {
+                            // Claude says this is about something else: a new conversation began with this question.
+                            talk_list.insert_child_after(&divider(), asked.prev_sibling().as_ref());
                         }
-                        state.borrow_mut().history.push((question.clone(), text.clone()));
-                        text
+                        talk_list.append(&bubble(&answer.reply, false));
+                        if !answer.shapes.is_empty() {
+                            draw_on_screen(&screen, &answer.shapes);
+                        }
+                        state.borrow_mut().chat.add(&question, &answer.reply, answer.new_topic, &answer.summary);
                     }
-                    Err(problem) => format!("Sorry, that failed: {problem}"),
-                };
-                state.borrow_mut().busy = false;
-                state.borrow_mut().last_answer = Some(Instant::now());
-                panel.remove_css_class("thinking"); // the pill grows back to the full bar…
-                bar.set_visible_child_name("ask");
-                reply.set_text(&format!("{question}\n→ {text}"));
-                let answer = answer.clone();
-                glib::timeout_add_local_once(Duration::from_millis(EASE_MS as u64 / 2), move || {
-                    answer.set_reveal_child(true) // …then the answer slides down
-                });
-                entry.grab_focus();
-                // Asked by voice? Then a follow-up can be spoken right away, without "Hey Voks".
-                let follow_up = state.borrow_mut().follow_up.take();
-                if let Some(ears) = follow_up.filter(|_| window.is_visible() && !panel.has_css_class("hidden")) {
-                    ears.more();
-                    state.borrow_mut().message =
-                        Some(Message { place: None, ears, by_name: true, opened: false, typed: false, finishing: false });
-                    show_listening("Anything else? I'm listening…");
+                    Err(problem) => talk_list.append(&bubble(&format!("Sorry, that failed: {problem}"), false)),
                 }
+                state.borrow_mut().busy = false;
+                entry.grab_focus();
+                listen_on();
             });
         });
     }
+    new_button.connect_clicked(move |_| start_over());
+    let on_close = close.clone();
+    close_button.connect_clicked(move |_| on_close());
 
     let on_microphone = talk.clone();
     entry.connect_icon_press(move |_, icon| {
@@ -763,6 +844,23 @@ fn draw_bars(pen: &cairo::Context, height: f64, levels: &VecDeque<f64>) {
         pen.line_to(x, height / 2.0 + half);
     }
     let _ = pen.stroke();
+}
+
+/// One message in the conversation: yours on the right, voks's on the left.
+fn bubble(text: &str, mine: bool) -> gtk::Label {
+    let label = gtk::Label::builder().label(text).wrap(true).xalign(0.0).max_width_chars(42).build();
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar); // break a long link rather than widen the window
+    label.set_halign(if mine { gtk::Align::End } else { gtk::Align::Start });
+    label.add_css_class("said");
+    label.add_css_class(if mine { "me" } else { "voks" });
+    label
+}
+
+/// The line that marks where a new conversation starts.
+fn divider() -> gtk::Label {
+    let label = gtk::Label::new(Some("— new conversation —"));
+    label.add_css_class("divider");
+    label
 }
 
 /// Put spoken words in the box, after anything already typed there.
@@ -850,22 +948,9 @@ fn draw_veil(pen: &cairo::Context, width: f64, height: f64, region: Rect) {
     let _ = pen.stroke();
 }
 
-/// Where the box's window goes (its top margin), so the box never hides the outlined region:
-/// just under it, or just over it when there's no room under it. BOX_TOP without a region.
-fn box_top(region: Option<Rect>, screen_height: i32) -> i32 {
-    const CSS_MARGIN: i32 = 70; // .panel's margin: the bar starts this far into the window
-    const BAR: i32 = 76; // the bar's height
-    const ROOM: i32 = 360; // the bar plus a few lines of answer
-    const SPACE: i32 = 16; // between the bar and the region
-    let Some(region) = region else { return BOX_TOP };
-    let (region_top, region_bottom) = (region.top as i32, region.bottom as i32);
-    if region_bottom + ROOM <= screen_height {
-        region_bottom + SPACE - CSS_MARGIN // under it
-    } else if region_top - SPACE - BAR - CSS_MARGIN >= 0 {
-        region_top - SPACE - BAR - CSS_MARGIN // over it
-    } else {
-        BOX_TOP // the region fills the screen: nowhere better
-    }
+/// The chat sits in the bottom-right corner; on the left if the outlined region is mostly on the right.
+fn goes_left(region: Rect, screen_width: f64) -> bool {
+    (region.left + region.right) / 2.0 > screen_width / 2.0
 }
 
 // ---- asking Claude ------------------------------------------------------------------------------
@@ -919,33 +1004,83 @@ fn claude() -> Command {
     command
 }
 
-/// One claude call, about the whole screen or just the outlined `region` of it.
-/// Returns the answer and shapes already in screen pixels.
-fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region: Option<Rect>)
-    -> Result<(String, Vec<String>), String> {
-    let png = png.ok_or("no screenshot")?;
-    let (screen_width, screen_height) = png_size(png).ok_or("bad screenshot")?;
-    // ponytail: assumes screen scale 1 (slurp gives logical pixels, grim real ones); scale both if that changes.
-    let crop = region.unwrap_or(Rect::sized(0.0, 0.0, screen_width as f64, screen_height as f64));
-    let shot_width = (crop.width() as u32).min(SHOT_WIDTH); // a small region goes at full sharpness: better pointing
-    let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png, crop, shot_width)?);
-    // The last few questions and answers, oldest first, so follow-ups make sense.
-    let earlier: String = history.iter().rev().take(HISTORY).rev()
-        .map(|(question, answer)| format!("Earlier Q: {question}\nEarlier A: {answer}\n"))
-        .collect();
+/// A screenshot, ready to send.
+struct Shot {
+    jpg: String,  // as base64 text
+    width: u32,   // how wide the sent picture is
+    crop: Rect,   // which part of the screen it shows
+    of_region: bool, // did the user outline that part?
+}
+
+impl Shot {
+    /// The whole screen, or just the outlined `region` of it.
+    fn take(png: &[u8], region: Option<Rect>) -> Result<Shot, String> {
+        let (screen_width, screen_height) = png_size(png).ok_or("bad screenshot")?;
+        // ponytail: assumes screen scale 1 (slurp gives logical pixels, grim real ones); scale both if that changes.
+        let crop = region.unwrap_or(Rect::sized(0.0, 0.0, screen_width as f64, screen_height as f64));
+        let width = (crop.width() as u32).min(SHOT_WIDTH); // a small region goes at full sharpness: better pointing
+        let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png, crop, width)?);
+        Ok(Shot { jpg, width, crop, of_region: region.is_some() })
+    }
+}
+
+/// What Claude said.
+struct Answer {
+    reply: String,
+    shapes: Vec<String>, // things to draw, in screen pixels
+    new_topic: bool,     // the question had nothing to do with the conversation before it
+    needs_screen: bool,  // it can't answer without seeing the screen
+    summary: String,     // of the conversation, if we asked for one
+}
+
+/// Answer a question, sending a screenshot only when it's needed: they cost more than all the rest.
+fn answer_to(question: &str, context: &str, sum_up: bool, png: Option<&[u8]>, region: Option<Rect>) -> Result<Answer, String> {
+    if region.is_none() && !about_screen(question) {
+        let answer = ask(question, context, sum_up, None)?;
+        if !answer.needs_screen {
+            return Ok(answer);
+        }
+    }
+    ask(question, context, sum_up, Some(&Shot::take(png.ok_or("no screenshot")?, region)?))
+}
+
+/// The shape Claude's answer must have, as a JSON schema. Asks only for what's of use this time.
+fn schema(with_shot: bool, with_context: bool, sum_up: bool) -> serde_json::Value {
+    let mut fields = serde_json::json!({"reply": {"type": "string"}});
+    if with_shot {
+        fields["shapes"] = serde_json::json!({"type": "array", "items": {"type": "string"}});
+    } else {
+        fields["needs_screen"] = serde_json::json!({"type": "boolean"});
+    }
+    if with_context {
+        fields["new_topic"] = serde_json::json!({"type": "boolean",
+            "description": "true only if the question is clearly unrelated to the earlier ones"});
+    }
+    if sum_up {
+        fields["summary"] = serde_json::json!({"type": "string",
+            "description": "the conversation so far in under 100 words: facts, names and decisions a follow-up may need"});
+    }
+    let required: Vec<String> = fields.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect();
+    serde_json::json!({"type": "object", "required": required, "properties": fields})
+}
+
+/// One claude call.
+fn ask(question: &str, context: &str, sum_up: bool, shot: Option<&Shot>) -> Result<Answer, String> {
     // One user message holding the picture and the text, the way `claude --input-format stream-json` reads it.
-    let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": jpg}},
-        {"type": "text", "text": format!("{earlier}{question}")}]}});
-    // The answer must come back as JSON in this shape: {"reply": "...", "shapes": ["circle:…", …]}.
-    let schema = r#"{"type":"object","required":["reply","shapes"],"properties":{
-        "reply":{"type":"string"},"shapes":{"type":"array","items":{"type":"string"}}}}"#;
+    let mut content = vec![];
+    if let Some(shot) = shot {
+        content.push(serde_json::json!(
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": shot.jpg}}));
+    }
+    content.push(serde_json::json!({"type": "text", "text": format!("{context}{question}")}));
+    let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
+    let schema = schema(shot.is_some(), !context.is_empty(), sum_up).to_string();
 
     let mut child = claude()
         .args(["-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
                "--output-format", "stream-json", "--tools", "", "--setting-sources", "",
                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"])
-        .args(["--system-prompt", &prompt(shot_width, region.is_some()), "--json-schema", schema])
+        .args(["--system-prompt", &prompt(shot), "--json-schema", &schema])
         .env("MAX_THINKING_TOKENS", "0") // no thinking: fewer output tokens
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -971,12 +1106,20 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region:
         return Err(if last_200.is_empty() { "no answer".into() } else { last_200 });
     };
     let answer = &result["structured_output"];
-    // Claude's shapes are in the sent picture's pixels: stretch them back up and move them to the crop.
-    let scale = crop.width() / shot_width as f64;
-    let shapes = answer["shapes"].as_array().into_iter().flatten()
-        .filter_map(|shape| shape.as_str().and_then(|text| to_screen(text, scale, (crop.left, crop.top))))
-        .collect();
-    Ok((answer["reply"].as_str().unwrap_or("").to_string(), shapes))
+    let text = |name: &str| answer[name].as_str().unwrap_or_default().to_string();
+    Ok(Answer {
+        reply: text("reply"),
+        // Claude's shapes are in the sent picture's pixels: stretch them back up and move them to the crop.
+        shapes: shot.map_or(vec![], |shot| {
+            let scale = shot.crop.width() / shot.width as f64;
+            answer["shapes"].as_array().into_iter().flatten()
+                .filter_map(|shape| to_screen(shape.as_str()?, scale, (shot.crop.left, shot.crop.top)))
+                .collect()
+        }),
+        new_topic: answer["new_topic"] == true,
+        needs_screen: answer["needs_screen"] == true,
+        summary: text("summary"),
+    })
 }
 
 /// Ask `ink` (next to this program) to circle things on that screen.
@@ -1005,14 +1148,16 @@ mod tests {
     }
 
     #[test]
-    fn the_box_never_hides_the_region() {
-        assert_eq!(box_top(None, 1440), 220);
-        // room under the region: the bar's top (window top + 70px CSS margin) sits 16px under it
-        assert_eq!(box_top(Some(Rect::sized(100.0, 100.0, 400.0, 300.0)), 1440), 400 + 16 - 70);
-        // region near the bottom: the bar's bottom sits 16px over it
-        assert_eq!(box_top(Some(Rect::sized(100.0, 900.0, 400.0, 500.0)), 1440), 900 - 16 - 76 - 70);
-        // region fills the screen: nowhere to go, keep the usual spot
-        assert_eq!(box_top(Some(Rect::sized(0.0, 0.0, 2560.0, 1440.0)), 1440), 220);
+    fn the_chat_stays_off_the_region() {
+        assert!(!goes_left(Rect::sized(100.0, 100.0, 400.0, 300.0), 2560.0));
+        assert!(goes_left(Rect::sized(1900.0, 900.0, 600.0, 500.0), 2560.0));
+    }
+
+    #[test]
+    fn asks_only_for_what_is_needed() {
+        let names = |schema: serde_json::Value| schema["required"].to_string();
+        assert_eq!(names(schema(false, false, false)), r#"["needs_screen","reply"]"#);
+        assert_eq!(names(schema(true, true, true)), r#"["new_topic","reply","shapes","summary"]"#);
     }
 
     #[test]

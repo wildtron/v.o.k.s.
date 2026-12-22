@@ -4,9 +4,9 @@
 
 Two small Rust programs that let Claude help you on screen.
 
-- **`voks`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
-  The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
-  **Esc** closes it.
+- **`voks`**: a floating chat with Claude that you talk to or type in. Press **Mod+/** or say **"Hey Voks"**.
+  It sits in the corner with the conversation so far; click any other window to go on working next to it, and
+  **Esc** closes it. Say **"new Voks"** (or click +) for a new conversation; it also notices a new subject by itself.
   Or say **"Hey Voks"** and just talk. The window you're in decides where your words go: a Claude Code session
   gets them typed in and sent, a terminal gets them typed (you press Enter), anywhere else it's a question for voks.
   "Hey Voks, **type** …" types into any other window; "Hey Voks, **question** …" asks voks even from a Claude session.
@@ -45,6 +45,7 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/voks.rs`.
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
 | `src/bin/voks.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
 | `src/voice.rs` | `Ears`: a running listen.py, and the few orders it understands. `#[derive(Clone, PartialEq)]` on a struct with a GTK object in it: cheap handles you can compare. |
+| `src/chat.rs` | `Chat`: the conversation, and which part of it Claude needs to see again. All plain logic, so it's easy to test. |
 | `src/session.rs` | Finds the Claude session or terminal in the window you're in and types there. It never types while Claude is asking a question, because that would answer it. |
 | `src/listen.py` | Speech to text. `called()`: was that meant for voks? `finished()`: was that the end of the message? `Listener` follows the sound piece by piece. |
 
@@ -63,13 +64,15 @@ Things worth knowing:
 - **Regions:** `voks --region` runs `slurp`, saves the pick to `/run/user/<uid>/voks.region`,
   then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
   `to_screen()` scales them and shifts them by where the crop starts.
-- **Conversations:** every question is a fresh `claude` run, so voks sends the conversation so far along (up to 20
-  questions and answers) and a new screenshot. After 10 minutes without a question, a new conversation starts.
+- **Conversations:** every question is a fresh `claude` run, so voks sends the current conversation along. Claude says in
+  its answer if the question was about something new; then the older part isn't sent any more. Once a conversation
+  is long (about 1,000 tokens), Claude sums it up along with an answer, and the summary goes instead. You can read
+  everything back in the chat; it's kept in `~/.local/state/voks-chat.jsonl`, readable only by you.
 - **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down.
   `uv` fetches Whisper by itself the first time (about 460 MB with the model). It uses up to 4 cores
   while someone talks, at low priority.
 - **"Hey Voks":** a small speech detector runs all the time (about 0.2% of a CPU core in a quiet room); Whisper wakes
   up only when someone talks. The name has to come first: "I think Voks can…" and "Voks is…" are about it, not to it.
   No sound is saved or sent; Claude gets only the words of a question. Takes about 550 MB of memory.
-- **Tokens:** each question is one `claude --as personal -p` run with a short prompt, no tools,
-  no thinking and a 960px screenshot. That's about 2,100 tokens, roughly 1¢.
+- **Tokens:** about 1,100 for a question, or 1,800 (0.8¢) with a screenshot, which goes along only if the question sounds
+  like it's about the screen. If that guess is wrong, Claude asks for it and voks sends it. Dictation costs nothing.

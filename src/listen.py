@@ -5,7 +5,8 @@
 #
 # Sound comes in on stdin (raw 16-bit numbers, 16,000 a second, one channel). Out come these lines:
 #
-#   wake <name>     someone called "voks" (ask voks) or "claude" (type into Claude Code)
+#   wake <name>     someone called "voks" (ask voks), "new" (that, in a new
+#                   conversation) or "claude" (type into Claude Code)
 #   level <n n n n> how loud it is right now, 0 to 100, for the moving bars; only during a message
 #   typed <words>   everything said so far, a few times while they talk
 #   ask <words>     the finished message: they said "that's all", or went quiet (or voks sent "finish")
@@ -45,7 +46,7 @@ GIVE_UP = 235  # with no words at all, stop listening after this much quiet (a m
 TOO_LONG = 2350  # and never listen for longer than this (10 minutes)
 
 NAME = r"(?:(?P<claude>claude|claud|clawd|clod)|voks|vox|vocs|vocks|vokes)\b"
-CALL = re.compile(rf"^\W*(?P<hey>(?:hey|hi|hello|ok|okay)\W+)?{NAME}(?P<after>\W*)(?P<rest>.*)$", re.I | re.S)
+CALL = re.compile(rf"^\W*(?P<hey>(?:hey|hi|hello|ok|okay)\W+)?(?P<new>new\W+)?{NAME}(?P<after>\W*)(?P<rest>.*)$", re.I | re.S)
 # "Voks" with no "hey" and no pause after it counts only before words that start a question or an order…
 ASKING = re.compile(
     r"(?:what|whats|what's|who|who's|when|where|where's|why|how|how's|which|open|show|find|tell|explain|help"
@@ -65,10 +66,17 @@ def called(text):
     if not call:
         return None  # the name has to come first: "I think Voks can do that" is about it, not to it
     rest = call["rest"].strip()
+    if call["new"] and call["claude"]:
+        return None  # "the new Claude…"
     # Whisper writes a comma where the speaker paused: "Voks, open…" is a call, "Voks is…" is not.
     if call["hey"] or not rest or "," in call["after"] or ASKING.match(rest):
-        return rest
+        return after_name(call)
     return None
+
+
+def after_name(call):
+    """The words after the name. "New Voks" stays in, because it means something: start a new conversation."""
+    return ("New Voks. " if call["new"] else "") + call["rest"].strip()
 
 
 # Ways to say "that was my message". It has to be a sentence of its own at the very end, so
@@ -186,7 +194,7 @@ class Listener:
         """The current sentence as text, without "Hey Voks" in front."""
         text = self.write_down(self.said, HINT if self.named else None, quick)
         call = CALL.match(text)
-        return call["rest"].strip() if call and (self.named or call["hey"]) else text.strip()
+        return after_name(call).strip() if call and (self.named or call["hey"]) else text.strip()
 
     def check_opening(self):
         """Partway in: open the box as soon as it's clear they mean us, drop what clearly isn't for anyone here."""
@@ -245,7 +253,7 @@ class Listener:
         self.taking = self.named = True
         self.wait = WAIT
         self.length = 0
-        self.say("wake claude" if call["claude"] else "wake voks")
+        self.say("wake " + ("claude" if call["claude"] else "new" if call["new"] else "voks"))
 
 
 def load():
@@ -361,6 +369,8 @@ def check():
         "Voks, what time is it in Tokyo?": "what time is it in Tokyo?",
         "Vox open the settings menu for me.": "open the settings menu for me.",
         "Voks can you explain this error?": "can you explain this error?",
+        "New Voks.": "New Voks. ",
+        "Hey, new Vox, what is this?": "New Voks. what is this?",
         "Claude": "",
         "Claude, rename the folder.": "rename the folder.",
         "Claude fix the failing test": "fix the failing test",
@@ -382,6 +392,8 @@ def check():
         "Voxel art is fun.",
         "Claude is an assistant made by Anthropic.",
         "Claude Code can do that too.",
+        "New Claude, who dis?",
+        "New Vox album is out.",
         "I asked Claude to fix it.",
         "Cloud storage is getting expensive.",
     ]:

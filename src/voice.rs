@@ -85,7 +85,7 @@ impl Ears {
 
 /// While this file exists, nothing listens for "Hey Voks". It's kept across restarts, so off stays off.
 pub fn off_switch() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/voks-mute")
+    crate::state_file("voks-mute")
 }
 
 /// Turn listening for "Hey Voks" off, or back on.

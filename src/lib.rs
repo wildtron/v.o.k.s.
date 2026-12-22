@@ -4,6 +4,7 @@
 //!
 //! Screen coordinates: x counts pixels from the left edge, y counts pixels down from the top.
 
+pub mod chat;
 pub mod session;
 pub mod voice;
 
@@ -223,6 +224,12 @@ pub fn add_css(css: &str) {
 pub fn run_file(name: &str) -> PathBuf {
     let uid = std::fs::metadata("/proc/self").map(|info| std::os::unix::fs::MetadataExt::uid(&info)).unwrap_or(1000);
     PathBuf::from(format!("/run/user/{uid}/{name}"))
+}
+
+/// A file that's kept across restarts, like ~/.local/state/voks-chat.jsonl.
+pub fn state_file(name: &str) -> PathBuf {
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state");
+    std::env::var_os("XDG_STATE_HOME").map_or_else(home, PathBuf::from).join(name)
 }
 
 /// Where a program keeps its pid, like /run/user/1000/ink.pid.
