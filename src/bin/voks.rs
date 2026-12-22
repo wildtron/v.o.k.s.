@@ -3,8 +3,8 @@
 //! gears, then grows back with the answer. If the answer points at something on screen, `ink`
 //! circles it. Esc or Mod+/ closes the box.
 //!
-//! To talk instead of type, tap Space in the empty box (or click the microphone), speak, and tap
-//! Space again: the words are sent if there are three or more. Esc cancels. See src/voice.rs.
+//! To talk instead of type, tap Space in the empty box (or click the microphone). Your words show up
+//! as you speak. Say "okay, that's all" (or tap Space again) to send; Esc cancels. See src/voice.rs.
 //!
 //!   voks [--output DP-4]   run hidden in the background (niri starts it at login);
 //!                                without --output it opens on the screen you are working on
@@ -15,8 +15,8 @@
 //!
 //!   voks --mute                  stop listening for "Hey Voks", or start again
 //!
-//! Say "Hey Voks" (or "Voks, …") and it opens by itself; ask, and the answer comes. Listening happens
-//! on this machine only (src/wake.py); Claude is asked only once there's a question.
+//! Say "Hey Voks" (or "Voks, …") and it opens by itself and takes down your question the same way. Listening
+//! happens on this machine only (src/listen.py); Claude is asked only once there's a question.
 //!
 //! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
 //! no tools, no thinking and one shrunk screenshot, about 2,100 tokens.
@@ -33,7 +33,7 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use voks::voice::{enough_words, off_switch, toggle_mute, wake_listener, Recording};
+use voks::voice::{enough_words, off_switch, toggle_mute, Ears, Listen};
 use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
 use voks::{Rect, ACCENT, BLACK};
 use std::cell::{Cell, RefCell};
@@ -41,15 +41,17 @@ use std::f64::consts::PI;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MODEL: &str = "sonnet";
 const SHOT_WIDTH: u32 = 960; // screenshot width sent: keeps pointing accurate at ~700 image tokens
-const HISTORY: usize = 3; // earlier questions and answers sent along, for follow-ups
+const HISTORY: usize = 20; // at most this many earlier questions and answers are sent along, for follow-ups
+const NEW_TALK: Duration = Duration::from_secs(10 * 60); // after this long without a question, start afresh
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
 const APP_ID: &str = "gdn.sjf.Voks"; // one copy per login: running it again pokes that copy
 const REGION_FILE: &str = "voks.region"; // `--region` leaves the outlined part here for the running copy
 const HINT: &str = "Ask anything… or tap Space to talk"; // shown in the empty box
+const LISTENING: &str = "Listening… say \"that's all\" to send"; // …and while you talk
 const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
 
 const CSS: &str = "
@@ -82,6 +84,7 @@ fn prompt(shot_width: u32, of_region: bool) -> String {
     format!(
         "You are a helpful assistant answering any question, on any topic. You also get a {shot_width}px-wide
 screenshot of {what}: use it only when the question is about something on screen.
+Earlier questions and answers, if any, are the same conversation: a short question is likely a follow-up.
 Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.
 When pointing helps, add shapes in screenshot pixels: circle:X,Y,R:label | box:X1,Y1,X2,Y2:label |
 arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
@@ -151,17 +154,21 @@ struct State {
     screen: String,                 // which screen the box is on, like "DP-4"
     screenshot: Option<Vec<u8>>,    // PNG taken when the box opened
     busy: bool,                     // waiting for an answer
-    history: Vec<(String, String)>, // earlier (question, answer) pairs
+    history: Vec<(String, String)>, // this conversation so far: (question, answer) pairs
+    last_answer: Option<Instant>,   // when the last answer came
+    asked_about_shot: bool,         // the screenshot was used already: the screen may look different now
+    follow_up: Option<Ears>,        // the question came by "Hey Voks": listen for a follow-up after the answer
     region: Option<Rect>,           // the outlined part of the screen, if any
-    voice: Voice,                   // where dictation is
+    message: Option<Message>,       // the message being spoken, if any
 }
 
-/// Where dictation is: each tap of Space moves it one step on.
-enum Voice {
-    Off,
-    Called { opened: bool }, // someone said "Hey Voks"; the question is coming. Did that open the box?
-    Listening(Recording), // the microphone is on
-    Writing(u32),         // the microphone is off, and the words of the recording with this id are on their way
+/// A message being spoken.
+struct Message {
+    ears: Ears,      // who is listening
+    by_name: bool,   // started by "Hey Voks" (else by Space or the microphone button)
+    opened: bool,    // did that open the box? Then it closes again if nothing is said
+    typed: bool,     // words of it are showing under the bar
+    finishing: bool, // Space was tapped: the last words are on their way
 }
 
 /// Make the (hidden) box. Returns the function that opens or closes it.
@@ -179,8 +186,11 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         screenshot: None,
         busy: false,
         history: vec![],
+        last_answer: None,
+        asked_about_shot: false,
+        follow_up: None,
         region: None,
-        voice: Voice::Off,
+        message: None,
     }));
 
     // The veil: a second, full-screen window under the box. It dims everything outside the
@@ -273,6 +283,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             }
             let screen = state.borrow().screen.clone();
             state.borrow_mut().screenshot = grab(&screen); // before the veil and the box show up
+            state.borrow_mut().asked_about_shot = false;
             state.borrow_mut().region = picked.map(|(_, region)| region);
             let screen_height = state.borrow().screenshot.as_deref().and_then(png_size).map_or(1440, |(_, height)| height);
             window.set_margin(Edge::Top, box_top(state.borrow().region, screen_height));
@@ -293,76 +304,31 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             entry.grab_focus();
         }
     };
-    // Dictation, one step on: start listening, or stop and write down what was said.
-    let talk = {
-        let (panel, entry, answer, reply, state) =
-            (panel.clone(), entry.clone(), answer.clone(), reply.clone(), state.clone());
-        move || {
-            if state.borrow().busy {
-                return; // still answering the last question
-            }
-            let tell = {
-                let (answer, reply) = (answer.clone(), reply.clone());
-                move |text: &str| {
-                    reply.set_text(text);
-                    answer.set_reveal_child(true);
-                }
-            };
-            // Take the current step out of `state` (leaving Off), so we own the recording in it.
-            let step = std::mem::replace(&mut state.borrow_mut().voice, Voice::Off);
-            match step {
-                Voice::Off => match Recording::start() {
-                    Ok(recording) => {
-                        state.borrow_mut().voice = Voice::Listening(recording);
-                        panel.add_css_class("listening");
-                        entry.set_placeholder_text(Some("Listening… Space to send, Esc to cancel"));
-                    }
-                    Err(problem) => tell(&format!("Sorry, I can't listen: {problem}")),
-                },
-                Voice::Listening(recording) => {
-                    let id = recording.id();
-                    state.borrow_mut().voice = Voice::Writing(id);
-                    panel.remove_css_class("listening");
-                    entry.set_placeholder_text(Some("Writing it down…"));
-                    answer.set_reveal_child(false); // the last answer (or problem) is old news now
-                    let (entry, state) = (entry.clone(), state.clone());
-                    glib::spawn_future_local(async move {
-                        let words = gtk::gio::spawn_blocking(move || recording.stop())
-                            .await
-                            .unwrap_or_else(|_| Err("the dictation thread crashed".into()));
-                        if !matches!(state.borrow().voice, Voice::Writing(now) if now == id) {
-                            return; // cancelled meanwhile: nobody is waiting for these words
-                        }
-                        state.borrow_mut().voice = Voice::Off;
-                        entry.set_placeholder_text(Some(HINT));
-                        match words {
-                            Ok(words) if words.is_empty() => tell("I didn't hear any words."),
-                            Ok(words) => {
-                                add_words(&entry, &words);
-                                if enough_words(&words) {
-                                    entry.emit_activate(); // the same as pressing Enter
-                                }
-                            }
-                            Err(problem) => tell(&format!("Sorry, dictation failed: {problem}")),
-                        }
-                    });
-                }
-                waiting => state.borrow_mut().voice = waiting, // nothing to do but wait: put it back
-            }
+    // Show something under the bar: an answer, a problem, or the words being said.
+    let tell = {
+        let (answer, reply) = (answer.clone(), reply.clone());
+        move |text: &str| {
+            reply.set_text(text);
+            answer.set_reveal_child(true);
         }
     };
-    // Drop whatever is being said or written down. Returns whether there was anything to drop.
-    let hush = {
+    // The message is over, one way or another: put the bar back to normal. Gives the message, if any.
+    let message_over = {
         let (panel, entry, state) = (panel.clone(), entry.clone(), state.clone());
         move || {
-            let step = std::mem::replace(&mut state.borrow_mut().voice, Voice::Off);
             panel.remove_css_class("listening");
             entry.set_placeholder_text(Some(HINT));
-            match step {
-                Voice::Off => return false,
-                Voice::Listening(recording) => recording.cancel(),
-                // The words still come, but whoever gets them sees they're not wanted.
-                Voice::Writing(_) | Voice::Called { .. } => {}
+            state.borrow_mut().message.take()
+        }
+    };
+    // Drop whatever is being said. Returns whether there was anything to drop.
+    let hush = {
+        let (answer, message_over) = (answer.clone(), message_over.clone());
+        move || {
+            let Some(message) = message_over() else { return false };
+            message.ears.forget();
+            if message.typed {
+                answer.set_reveal_child(false); // the words so far; without any, it's still the last answer
             }
             true
         }
@@ -373,7 +339,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             (window.clone(), panel.clone(), answer.clone(), entry.clone(), veil.clone(), state.clone());
         let hush = hush.clone();
         move || {
-            hush(); // never leave the microphone on behind a closed box
+            hush(); // never go on taking down words behind a closed box
             panel.add_css_class("hidden");
             veil.set_visible(false);
             state.borrow_mut().region = None;
@@ -405,54 +371,114 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         }
     };
 
-    // "Hey Voks": what to do with each line wake.py prints.
+    // What to do with each line that listen.py prints. `ears` says which one it came from.
     let heard = {
         let (window, panel, entry, state) = (window.clone(), panel.clone(), entry.clone(), state.clone());
-        let (open, close, hush) = (open.clone(), close.clone(), hush.clone());
-        move |line: &str| {
-            if line == "wake" {
-                if state.borrow().busy || !matches!(state.borrow().voice, Voice::Off) {
-                    return; // already answering or listening
+        let (answer, open, close, tell) = (answer.clone(), open.clone(), close.clone(), tell.clone());
+        move |ears: &Ears, line: &str| {
+            let (event, words) = line.split_once(' ').unwrap_or((line, ""));
+            if event == "wake" {
+                if state.borrow().busy || state.borrow().message.is_some() {
+                    ears.forget(); // already answering or listening
+                    return;
                 }
                 let opened = !window.is_visible() || panel.has_css_class("hidden");
                 if opened {
                     open();
                 }
-                state.borrow_mut().voice = Voice::Called { opened };
+                state.borrow_mut().message = Some(Message { ears: ears.clone(), by_name: true, opened, typed: false, finishing: false });
                 panel.add_css_class("listening");
-                entry.set_placeholder_text(Some("Yes? I'm listening… Esc to cancel"));
+                entry.set_placeholder_text(Some(LISTENING));
                 return;
             }
-            // "ask …" or "nothing": only wanted if we're still waiting (Esc may have ended it).
-            let Voice::Called { opened } = state.borrow().voice else { return };
-            hush();
-            if let Some(question) = line.strip_prefix("ask ") {
-                add_words(&entry, question);
-                entry.emit_activate(); // the same as pressing Enter
-            } else if opened {
-                close(); // it opened by itself for nothing, so it leaves by itself too
+            // Everything else is about a message: only wanted if it's still the one being spoken.
+            if !state.borrow().message.as_ref().is_some_and(|message| message.ears == *ears) {
+                return;
+            }
+            if event == "typed" {
+                if let Some(message) = &mut state.borrow_mut().message {
+                    message.typed = true;
+                }
+                tell(words); // under the bar, where there's room to see all of it
+                return;
+            }
+            let Some(message) = message_over() else { return };
+            match event {
+                "ask" => {
+                    answer.set_reveal_child(false);
+                    state.borrow_mut().follow_up = message.by_name.then(|| ears.clone());
+                    add_words(&entry, words);
+                    // Saying "that's all" is clear. A tap of Space may be a slip, so then it takes a few words.
+                    if !message.finishing || message.by_name || enough_words(words) {
+                        entry.emit_activate(); // the same as pressing Enter
+                    }
+                }
+                "kept" => {
+                    add_words(&entry, words);
+                    tell("It went quiet, so I stopped listening. Press Enter to send this.");
+                }
+                "nothing" if message.opened => close(), // it opened by itself, so it leaves by itself
+                "nothing" if message.by_name => {}
+                "nothing" => tell("I didn't hear any words."),
+                _ => tell(&format!("Sorry, I can't listen: {words}")),
             }
         }
     };
-    // Keep the listener running, unless it's switched off.
+    // Read lines from listen.py until it ends. `.await` waits for each one without freezing the window.
+    let follow = {
+        let heard = heard.clone();
+        move |ears: Ears| {
+            let heard = heard.clone();
+            async move {
+                if let Some(lines) = ears.lines() {
+                    while let Ok(Some(line)) = lines.read_line_utf8_future(glib::Priority::DEFAULT).await {
+                        heard(&ears, &line);
+                    }
+                }
+                // Only matters if it ended halfway through a message.
+                heard(&ears, "problem the speech program stopped");
+            }
+        }
+    };
+    // Space or the microphone button: start a message, or finish the one being spoken.
+    let talk = {
+        let (panel, entry, state, follow, tell) =
+            (panel.clone(), entry.clone(), state.clone(), follow.clone(), tell.clone());
+        move || {
+            if state.borrow().busy {
+                return; // still answering the last question
+            }
+            if let Some(message) = &mut state.borrow_mut().message {
+                if !message.finishing {
+                    message.finishing = true;
+                    message.ears.finish();
+                    panel.remove_css_class("listening");
+                    entry.set_placeholder_text(Some("Writing it down…"));
+                }
+                return;
+            }
+            match Ears::open(Listen::ToDictation) {
+                Ok(ears) => {
+                    state.borrow_mut().message =
+                        Some(Message { ears: ears.clone(), by_name: false, opened: false, typed: false, finishing: false });
+                    panel.add_css_class("listening");
+                    entry.set_placeholder_text(Some(LISTENING));
+                    glib::spawn_future_local(follow(ears));
+                }
+                Err(problem) => tell(&format!("Sorry, I {problem}")),
+            }
+        }
+    };
+    // Keep one listening for the name, unless that's switched off.
     glib::spawn_future_local(async move {
         loop {
             if off_switch().exists() {
                 glib::timeout_future_seconds(1).await;
                 continue;
             }
-            match wake_listener() {
-                Ok(listener) => {
-                    if let Some(output) = listener.stdout_pipe() {
-                        let lines = gtk::gio::DataInputStream::new(&output);
-                        // `.await` waits for the next line without freezing the window.
-                        while let Ok(Some(line)) = lines.read_line_utf8_future(glib::Priority::DEFAULT).await {
-                            heard(&line);
-                        }
-                    }
-                    heard("nothing"); // it ended: don't leave the box waiting for a question
-                }
-                Err(problem) => eprintln!("voks: can't listen for \"Hey Voks\": {problem}"),
+            match Ears::open(Listen::ForName) {
+                Ok(ears) => follow(ears).await,
+                Err(problem) => eprintln!("voks: {problem}"),
             }
             if !off_switch().exists() {
                 glib::timeout_future_seconds(30).await; // it broke (no microphone?): try again in a while
@@ -462,26 +488,42 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
 
     // Enter: morph the bar into the Thinking pill, ask in the background, then morph back.
     {
-        let (panel, bar, answer, reply, state) = (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone());
+        let (window, panel, bar, answer, reply, state) =
+            (window.clone(), panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone());
         entry.connect_activate(move |entry| {
             let question = entry.text().trim().to_string();
             if question.is_empty() || state.borrow().busy {
                 return;
             }
             state.borrow_mut().busy = true;
+            if state.borrow().last_answer.is_some_and(|when| when.elapsed() > NEW_TALK) {
+                state.borrow_mut().history.clear(); // that was another conversation
+            }
             entry.set_text("");
             answer.set_reveal_child(false);
             bar.set_visible_child_name("think");
             panel.add_css_class("thinking");
             // Copy out what the question needs, so the other thread doesn't touch `state`.
-            let (screenshot, screen, history, region) = {
+            let (screen, history, region) = {
                 let now = state.borrow();
-                (now.screenshot.clone(), now.screen.clone(), now.history.clone(), now.region)
+                (now.screen.clone(), now.history.clone(), now.region)
             };
+            let window = window.clone();
             let (panel, bar, answer, reply, state, entry) =
                 (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone(), entry.clone());
             // An async block: code that can pause at `.await` without freezing the window.
             glib::spawn_future_local(async move {
+                // A follow-up: the screen may have changed since the last question ("I clicked it, now
+                // what?"), so look again. Our own box blinks out for a moment to stay off the picture.
+                if state.borrow().asked_about_shot {
+                    window.set_opacity(0.0);
+                    glib::timeout_future(Duration::from_millis(60)).await;
+                    let screenshot = grab(&screen);
+                    window.set_opacity(1.0);
+                    state.borrow_mut().screenshot = screenshot;
+                }
+                state.borrow_mut().asked_about_shot = true;
+                let screenshot = state.borrow().screenshot.clone();
                 let asked = question.clone();
                 // The slow part runs on another thread so the animation keeps going.
                 let result = gtk::gio::spawn_blocking(move || ask(&asked, &history, screenshot.as_deref(), region))
@@ -498,6 +540,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     Err(problem) => format!("Sorry, that failed: {problem}"),
                 };
                 state.borrow_mut().busy = false;
+                state.borrow_mut().last_answer = Some(Instant::now());
                 panel.remove_css_class("thinking"); // the pill grows back to the full bar…
                 bar.set_visible_child_name("ask");
                 reply.set_text(&format!("{question}\n→ {text}"));
@@ -506,6 +549,15 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     answer.set_reveal_child(true) // …then the answer slides down
                 });
                 entry.grab_focus();
+                // Asked by voice? Then a follow-up can be spoken right away, without "Hey Voks".
+                let follow_up = state.borrow_mut().follow_up.take();
+                if let Some(ears) = follow_up.filter(|_| window.is_visible() && !panel.has_css_class("hidden")) {
+                    ears.more();
+                    state.borrow_mut().message =
+                        Some(Message { ears, by_name: true, opened: false, typed: false, finishing: false });
+                    panel.add_css_class("listening");
+                    entry.set_placeholder_text(Some("Anything else? I'm listening…"));
+                }
             });
         });
     }
@@ -525,10 +577,11 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         let (entry, state, space_held) = (entry.clone(), state.clone(), space_held.clone());
         let close = close.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
-            let dictating = !matches!(state.borrow().voice, Voice::Off);
+            let dictating = state.borrow().message.is_some();
+            let no_words_yet = state.borrow().message.as_ref().is_some_and(|message| !message.typed && !message.finishing);
             match key {
                 gdk::Key::Escape => {
-                    // The first Esc cancels dictation, the next one closes the box.
+                    // The first Esc cancels what's being said, the next one closes the box.
                     if !hush() {
                         close();
                     }
@@ -539,7 +592,12 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     }
                 }
                 gdk::Key::Return | gdk::Key::KP_Enter if dictating => talk(),
-                _ if dictating => {} // no typing while words are on their way into the box
+                // Typing before a word is said means they'd rather type: stop listening, and let the key through.
+                _ if dictating && no_words_yet && key.to_unicode().is_some_and(|letter| !letter.is_control()) => {
+                    hush();
+                    return glib::Propagation::Proceed;
+                }
+                _ if dictating => {} // no typing in the middle of talking
                 _ => return glib::Propagation::Proceed, // not ours: let the entry have it
             }
             glib::Propagation::Stop

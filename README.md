@@ -7,10 +7,10 @@ Two small Rust programs that let Claude help you on screen.
 - **`voks`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
   The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
   **Esc** closes it.
-  Or say **"Hey Voks"** and ask out loud: it opens, listens and answers. `voks --mute` (or a middle-click
-  on the Waybar icon) stops it listening for its name, and starts it again.
-  **Space** in the empty box starts dictation, like `/voice tap` in Claude Code: talk, then tap Space
-  again to send. Or click the microphone. Your voice stays on this machine and costs no tokens.
+  Or say **"Hey Voks"** and ask out loud, or tap **Space** in the empty box (or click the microphone).
+  Your words show up as you talk, and pausing is fine. Say **"okay, that's all"**, "I'm done", "you can
+  start" or the like to send it (or tap Space again). After an answer to "Hey Voks" it listens for a follow-up.
+  `voks --mute` (or a middle-click on the Waybar icon) stops it listening for its name, and starts it again.
   **Mod+Shift+/** first lets you drag over part of a screen, like a screenshot tool. The rest stays
   dimmed while you ask, and Claude sees only that part (sharper, so it points more accurately).
 - **`ink`**: draws circles, boxes, arrows and labels on top of a screen for a few seconds.
@@ -40,9 +40,8 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/voks.rs`.
 | `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. `struct Rect` with its `impl` block: a small type with methods. `set_color()`: what the "pen" is. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
 | `src/bin/voks.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
-| `src/voice.rs` | `Recording`: a struct that owns two running programs and a thread. `stop(mut self)` takes the recording itself, so Rust won't let you use it after it's stopped. |
-| `src/dictate.py` | The speech-to-text part, in 30 lines of Python. |
-| `src/wake.py` | "Hey Voks": `called()` decides if something was meant for voks, `Listener` follows the sound piece by piece. |
+| `src/voice.rs` | `Ears`: a running listen.py, and the few orders it understands. `#[derive(Clone, PartialEq)]` on a struct with a GTK object in it: cheap handles you can compare. |
+| `src/listen.py` | Speech to text. `called()`: was that meant for voks? `finished()`: was that the end of the message? `Listener` follows the sound piece by piece. |
 
 Names in the code say what things are: `pen` is cairo's drawing context (examples online call it `cr`),
 `canvas` is a GTK drawing area, and a `Rect` has a `left`, `top`, `right` and `bottom`.
@@ -59,9 +58,11 @@ Things worth knowing:
 - **Regions:** `voks --region` runs `slurp`, saves the pick to `/run/user/<uid>/voks.region`,
   then pokes the running copy, which reads that file when it opens. Shapes come back in crop pixels;
   `to_screen()` scales them and shifts them by where the crop starts.
-- **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down
-  in about a second. `uv` fetches Whisper by itself the first time (about 460 MB with the model). Fewer than
-  three words are put in the box but not sent. The microphone goes off by itself after 10 minutes at most.
+- **Conversations:** every question is a fresh `claude` run, so voks sends the conversation so far along (up to 20
+  questions and answers) and a new screenshot. After 10 minutes without a question, a new conversation starts.
+- **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down.
+  `uv` fetches Whisper by itself the first time (about 460 MB with the model). A minute of quiet stops it: your
+  words stay in the box, unsent.
 - **"Hey Voks":** a small speech detector runs all the time (about 0.2% of a CPU core in a quiet room); Whisper wakes
   up only when someone talks. The name has to come first: "I think Voks can…" and "Voks is…" are about it, not to it.
   No sound is saved or sent; Claude gets only the words of a question. Takes about 550 MB of memory.
