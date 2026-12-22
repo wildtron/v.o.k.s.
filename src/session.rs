@@ -32,9 +32,10 @@ pub fn meant_for<'a>(words: &'a str, to_claude: bool, near: &Option<Place>) -> (
         if to_claude {
             return (Goal::Place(place.clone()), words);
         }
-        for way in ["tell claude to", "ask claude to", "tell claude", "ask claude"] {
-            if let Some(rest) = after_word(words, way) {
-                return (Goal::Place(place.clone()), rest);
+        // "Cloud" is how Claude often gets written down.
+        for (verb, name) in [("tell", "claude"), ("ask", "claude"), ("tell", "cloud"), ("ask", "cloud")] {
+            if let Some(rest) = after_word(words, &format!("{verb} {name}")) {
+                return (Goal::Place(place.clone()), after_word(rest, "to").unwrap_or(rest));
             }
         }
     }
@@ -59,7 +60,14 @@ fn output_of(program: &str, args: &[&str]) -> Option<String> {
 
 /// Where typed words would go in the focused window. None if it's something else, like a browser.
 pub fn focused_place() -> Option<Place> {
-    let window: serde_json::Value = serde_json::from_str(&output_of("niri", &["msg", "-j", "focused-window"])?).ok()?;
+    let ask = |what: &str| serde_json::from_str::<serde_json::Value>(&output_of("niri", &["msg", "-j", what])?).ok();
+    let mut window = ask("focused-window")?;
+    if window.is_null() {
+        // The chat itself has the keyboard: then it's the window you were in just before, still in front.
+        let workspaces = ask("workspaces")?;
+        let id = &workspaces.as_array()?.iter().find(|workspace| workspace["is_focused"] == true)?["active_window_id"];
+        window = ask("windows")?.as_array()?.iter().find(|window| window["id"] == *id)?.clone();
+    }
     if window["app_id"] == "tmux-work" {
         return None; // voks is a personal tool: it stays out of the work sessions
     }
@@ -158,6 +166,9 @@ mod tests {
         // …unless you say to pass it on.
         assert_eq!(meant_for("type fix the test", false, &claude), (Goal::Place(claude.clone().unwrap()), "fix the test"));
         assert_eq!(meant_for("Tell Claude to fix the test", false, &claude), (Goal::Place(claude.clone().unwrap()), "fix the test"));
+        assert_eq!(meant_for("tell cloud to fix the test", false, &claude), (Goal::Place(claude.clone().unwrap()), "fix the test")); // misheard
+        let feature = "when I say minimize, the Vox window should minimize."; // said on 2026-12-22, and it didn't arrive
+        assert_eq!(meant_for(&format!("tell Claude {feature}"), false, &claude), (Goal::Place(claude.clone().unwrap()), feature));
         assert_eq!(meant_for("Type ls", false, &shell), (Goal::Place(shell.clone().unwrap()), "ls"));
         assert_eq!(meant_for("type hello", false, &None), (Goal::Anywhere, "hello"));
         assert_eq!(meant_for("tell Claude to fix it", false, &shell), (Goal::Voks, "tell Claude to fix it")); // no session here

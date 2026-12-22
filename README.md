@@ -14,6 +14,8 @@ Two small Rust programs that let Claude help you on screen.
   (surest: "Hey Claude, …") is typed and sent to the Claude Code session you're in. From a session, "Hey Voks, **tell
   Claude** …" passes it on, and so does an order that's clearly for that session ("run the tests"): Claude decides, and in
   doubt it's for voks. "Hey Voks, **type** …" types into the window you're in (in a terminal, you press Enter).
+  Saying "tell Claude …" works halfway through a chat too. **"Minimize yourself"** hides the chat (the conversation stays)
+  and **"close the highlighting"** removes what's drawn on screen; voks does those itself, at once and for no tokens.
   Bars move with your voice while it's recording, and your words show up as you talk. It sends after 5 quiet seconds
   (3 after "you get it?" and the like), or at once when you say "that's all" or "go ahead".
   "Never mind" or "close" drops it. Tapping **Space** in the empty box also starts and ends dictation.
@@ -82,6 +84,6 @@ Things worth knowing:
   back it stays on the small one until voks restarts. `uv` fetches everything by itself the first time (about 3 GB).
 - **"Hey Voks":** a small speech detector runs all the time (about 0.2% of a CPU core in a quiet room); Whisper wakes
   up only when someone talks. The name has to come first: "I think Voks can…" and "Voks is…" are about it, not to it.
-  No sound is saved or sent; Claude gets only the words of a question. 
+  No sound is saved or sent; Claude gets only the words of a question.
 - **Tokens:** about 1,100 for a question, or 1,800 (0.8¢) with a screenshot, which goes along only if the question sounds
   like it's about the screen. If that guess is wrong, Claude asks for it and voks sends it. Dictation costs nothing.

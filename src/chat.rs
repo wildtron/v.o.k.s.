@@ -114,6 +114,46 @@ pub fn wants_new_chat(text: &str) -> Option<&str> {
     (!rest.starts_with(char::is_alphanumeric)).then(|| rest.trim_start_matches([' ', ',', '.', '!', ':', '-']))
 }
 
+/// Things voks does by itself, at once, without asking Claude.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OwnOrder {
+    Hide,         // "minimize yourself"
+    EraseDrawing, // "close the highlighting"
+}
+
+/// Is the last sentence an order about voks itself? Every word has to fit, so "minimize Blender" isn't one.
+pub fn own_order(text: &str) -> Option<OwnOrder> {
+    const START: [&str; 24] = [
+        "okay", "ok", "alright", "all", "right", "now", "so", "and", "please", "can", "could", "you", "just", "i", "said", "hey",
+        "voks", "vox", "that's", "good", "thanks", "then", "well", "want",
+    ];
+    const VERBS: [&str; 11] = ["minimize", "hide", "close", "remove", "clear", "erase", "delete", "dismiss", "stop", "get", "take"];
+    const SMALL: [&str; 19] = [
+        "the", "that", "those", "these", "this", "it", "all", "of", "your", "my", "on", "screen", "please", "now", "rid", "away", "off", "for", "me",
+    ];
+    const ITSELF: [&str; 4] = ["yourself", "voks", "vox", "chat"];
+    const DRAWING: [&str; 16] = [
+        "highlight", "highlights", "highlighting", "highlighted", "drawing", "drawings", "circle", "circles", "boxes", "arrow", "arrows",
+        "marks", "annotations", "orange", "shapes", "labels",
+    ];
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let sentence = lower.split(['.', '!', '?', '\n']).rfind(|part| !part.trim().is_empty())?;
+    let words: Vec<&str> = sentence.split(|letter: char| !letter.is_alphanumeric() && letter != '\'').filter(|word| !word.is_empty()).collect();
+    let at = words.iter().position(|word| !START.contains(word))?;
+    let (verb, rest) = (words[at], &words[at + 1..]);
+    if !VERBS.contains(&verb) {
+        return None;
+    }
+    let only = |names: &[&str]| rest.iter().all(|word| SMALL.contains(word) || names.contains(word));
+    let some = |names: &[&str]| rest.iter().any(|word| names.contains(word));
+    if verb != "minimize" && some(&DRAWING) && only(&[&DRAWING[..], &["box"]].concat()) {
+        return Some(OwnOrder::EraseDrawing);
+    }
+    // niri can't minimize windows, so a plain "minimize" can only mean voks.
+    let itself = only(&[&ITSELF[..], &["window", "box"]].concat()) && (verb == "minimize" || some(&ITSELF));
+    (itself && ["minimize", "hide", "close", "dismiss"].contains(&verb)).then_some(OwnOrder::Hide)
+}
+
 /// Does a question sound like it's about the screen? Only a first guess, to save sending a
 /// screenshot with every question: Claude can still ask for it.
 pub fn about_screen(question: &str) -> bool {
@@ -192,6 +232,23 @@ mod tests {
         }
         for question in ["What is open?", "How do I close this?", "Can you explain this?", "Why did it stop?", ""] {
             assert!(!sounds_like_order(question), "{question}");
+        }
+    }
+
+    #[test]
+    fn knows_its_own_orders() {
+        for text in ["All right, that's good. Minimize yourself.", "minimize", "Okay, minimize the Vox window.", "Please hide yourself", "Hide the chat.",
+            "Voks, can you minimize?", "Minimize it."] {
+            assert_eq!(own_order(text), Some(OwnOrder::Hide), "{text}");
+        }
+        for text in ["Now I said close the highlighting", "Remove the orange boxes.", "clear the drawings", "Hide all of those circles on my screen please",
+            "Okay, thanks. Get rid of the highlights."] {
+            assert_eq!(own_order(text), Some(OwnOrder::EraseDrawing), "{text}");
+        }
+        for text in ["When I say minimize, the Voks window should minimize.", "tell Claude when I say minimize, the Vox window should minimize.",
+            "How do I minimize?", "minimize Blender", "close the window", "Close the file.", "hide", "Remove the boxes from the scene in Blender",
+            "What is highlighting?", "Close the dialog box", "", "Here's the highlighting box."] {
+            assert_eq!(own_order(text), None, "{text}");
         }
     }
 
