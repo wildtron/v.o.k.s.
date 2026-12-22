@@ -37,7 +37,7 @@ impl Ears {
             pw-record --rate 16000 --channels 1 --format s16 --raw - </dev/null 3<&- | {
                 with="--no-project --python 3.12 --with $1"
                 uv run --offline $with python -c "import faster_whisper" 2>/dev/null </dev/null 3<&- && offline=--offline
-                exec uv run $offline $with python -c "$2" "$3" "$4"
+                exec nice -n 10 uv run $offline $with python -c "$2" "$3" "$4" # nice: your other programs go first
             }"#;
         // The Waybar icon looks for the name "voks-wake": waiting for the name doesn't count as busy.
         let (name, way) = match what {

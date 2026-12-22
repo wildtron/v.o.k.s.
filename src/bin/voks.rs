@@ -33,10 +33,12 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
+use voks::session::{focused_place, type_anywhere, type_into, Place};
 use voks::voice::{enough_words, off_switch, toggle_mute, Ears, Listen};
 use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
 use voks::{Rect, ACCENT, BLACK};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -49,9 +51,12 @@ const HISTORY: usize = 20; // at most this many earlier questions and answers ar
 const NEW_TALK: Duration = Duration::from_secs(10 * 60); // after this long without a question, start afresh
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
 const APP_ID: &str = "gdn.sjf.Voks"; // one copy per login: running it again pokes that copy
+const BARS: usize = 14; // how many sound bars show while you talk
 const REGION_FILE: &str = "voks.region"; // `--region` leaves the outlined part here for the running copy
 const HINT: &str = "Ask anything… or tap Space to talk"; // shown in the empty box
-const LISTENING: &str = "Listening… say \"that's all\" to send"; // …and while you talk
+const LISTENING: &str = "Listening… say \"that's all\" to send"; // …and while you talk,
+const TO_CLAUDE: &str = "To Claude Code… say \"that's all\" to send"; // depending on where it goes
+const TO_TERMINAL: &str = "To the terminal… say \"that's all\""; // (typed, but Enter is up to you)
 const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
 
 const CSS: &str = "
@@ -68,7 +73,7 @@ window { background: transparent; }
 .panel entry { font-size: 26px; min-height: 52px; background: transparent; border: none;
                box-shadow: none; outline: none; color: #fff; }
 .panel.listening { border-color: rgb(217,120,87); } /* the microphone is on: ACCENT, in lib.rs */
-.panel.listening entry image.right { color: rgb(217,120,87); animation: pulse 1.4s ease-in-out infinite; }
+.panel.listening entry image.right { color: rgb(217,120,87); }
 .think { color: #d8d8e0; font-size: 20px; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0% { opacity: .45; } 50% { opacity: 1; } 100% { opacity: .45; } }
 .reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
@@ -164,6 +169,7 @@ struct State {
 
 /// A message being spoken.
 struct Message {
+    place: Option<Place>, // where to type it; None means it's a question for voks itself
     ears: Ears,      // who is listening
     by_name: bool,   // started by "Hey Voks" (else by Space or the microphone button)
     opened: bool,    // did that open the box? Then it closes again if nothing is said
@@ -231,6 +237,31 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         canvas.queue_draw(); // redraw every frame so the gears turn
         glib::ControlFlow::Continue
     });
+    // Sound bars next to the entry while the microphone takes down a message: they move with your
+    // voice, so you can see it hears you. `levels` holds loudness from 0 to 100, newest last.
+    let levels = Rc::new(RefCell::new(VecDeque::from([0.0; BARS])));
+    let bars = gtk::DrawingArea::builder().content_width(BARS as i32 * 7).content_height(40).visible(false).build();
+    {
+        let levels = levels.clone();
+        bars.set_draw_func(move |_, pen, _width, height| draw_bars(pen, height as f64, &levels.borrow()));
+    }
+    bars.add_tick_callback({
+        let levels = levels.clone();
+        let last_step = Cell::new(0.0);
+        move |canvas, _| {
+            // Four levels come at once, each for 1/16 second of sound: play them back one at a time.
+            let now = seconds(canvas);
+            if now - last_step.get() >= 1.0 / 17.0 && levels.borrow().len() > BARS {
+                last_step.set(now);
+                levels.borrow_mut().pop_front();
+                canvas.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        }
+    });
+    let ask_row = gtk::Box::builder().spacing(8).build();
+    ask_row.append(&entry);
+    ask_row.append(&bars);
     let label = gtk::Label::new(Some("Thinking…"));
     label.add_css_class("think");
     let thinking = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
@@ -243,7 +274,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         .interpolate_size(true)
         .hhomogeneous(false)
         .build();
-    bar.add_named(&entry, Some("ask"));
+    bar.add_named(&ask_row, Some("ask"));
     bar.add_named(&thinking, Some("think"));
     let reply = gtk::Label::builder().wrap(true).xalign(0.0).max_width_chars(64).build();
     reply.add_css_class("reply");
@@ -314,9 +345,10 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     };
     // The message is over, one way or another: put the bar back to normal. Gives the message, if any.
     let message_over = {
-        let (panel, entry, state) = (panel.clone(), entry.clone(), state.clone());
+        let (panel, entry, bars, state) = (panel.clone(), entry.clone(), bars.clone(), state.clone());
         move || {
             panel.remove_css_class("listening");
+            bars.set_visible(false);
             entry.set_placeholder_text(Some(HINT));
             state.borrow_mut().message.take()
         }
@@ -371,10 +403,65 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         }
     };
 
+    // Show that the microphone is taking down a message, and where it will go.
+    let show_listening = {
+        let (panel, entry, bars, levels) = (panel.clone(), entry.clone(), bars.clone(), levels.clone());
+        move |hint: &str| {
+            levels.replace(VecDeque::from([0.0; BARS]));
+            bars.set_visible(true);
+            panel.add_css_class("listening");
+            entry.set_placeholder_text(Some(hint));
+        }
+    };
+    // Show the box as a note only: the keyboard stays with the window you're in.
+    let open_note = {
+        let (window, panel, veil) = (window.clone(), panel.clone(), veil.clone());
+        move || {
+            window.set_visible(false);
+            veil.set_visible(false);
+            if let Some(screen) = focused_screen() {
+                put_on_screen(&window, &screen);
+            }
+            window.set_margin(Edge::Top, BOX_TOP);
+            window.set_keyboard_mode(KeyboardMode::None);
+            window.set_visible(true);
+            panel.remove_css_class("hidden");
+        }
+    };
+    // Type a finished message somewhere else, and say so if that didn't work.
+    let deliver = {
+        let (open_note, close, tell, panel, window) =
+            (open_note.clone(), close.clone(), tell.clone(), panel.clone(), window.clone());
+        move |place: Option<Place>, words: String| {
+            close();
+            let (open_note, close, tell, panel, window) =
+                (open_note.clone(), close.clone(), tell.clone(), panel.clone(), window.clone());
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(300)).await; // let the box go, and give the keyboard back
+                let typed = words.clone();
+                let result = gtk::gio::spawn_blocking(move || match place {
+                    Some(place) => type_into(&place, &typed),
+                    None => type_anywhere(&typed),
+                });
+                let Err(problem) = result.await.unwrap_or_else(|_| Err("typing crashed".into())) else { return };
+                if window.is_visible() && !panel.has_css_class("hidden") {
+                    return; // the box is in use again: don't write over it
+                }
+                open_note();
+                tell(&format!("{problem}:\n{words}"));
+                glib::timeout_future_seconds(10).await;
+                if window.keyboard_mode() == KeyboardMode::None {
+                    close(); // still that note
+                }
+            });
+        }
+    };
     // What to do with each line that listen.py prints. `ears` says which one it came from.
     let heard = {
         let (window, panel, entry, state) = (window.clone(), panel.clone(), entry.clone(), state.clone());
         let (answer, open, close, tell) = (answer.clone(), open.clone(), close.clone(), tell.clone());
+        let (open_note, deliver, show_listening, levels) =
+            (open_note.clone(), deliver.clone(), show_listening.clone(), levels.clone());
         move |ears: &Ears, line: &str| {
             let (event, words) = line.split_once(' ').unwrap_or((line, ""));
             if event == "wake" {
@@ -382,17 +469,38 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     ears.forget(); // already answering or listening
                     return;
                 }
-                let opened = !window.is_visible() || panel.has_css_class("hidden");
-                if opened {
-                    open();
+                // (A note, like "I didn't type this", doesn't count as the box being open.)
+                let opened = !window.is_visible()
+                    || panel.has_css_class("hidden")
+                    || window.keyboard_mode() == KeyboardMode::None;
+                // The window you're in decides: a Claude session or a terminal gets your words typed in,
+                // anywhere else (or with the box already open) it's a question for voks.
+                let place = if opened { focused_place() } else { None };
+                let hint = match &place {
+                    Some(Place::Claude(_)) => TO_CLAUDE,
+                    _ if words == "claude" => {
+                        ears.forget(); // there's no Claude session here to talk to
+                        return;
+                    }
+                    Some(Place::Terminal(_)) => TO_TERMINAL,
+                    None => LISTENING,
+                };
+                match &place {
+                    Some(_) => open_note(),
+                    None if opened => open(),
+                    None => {}
                 }
-                state.borrow_mut().message = Some(Message { ears: ears.clone(), by_name: true, opened, typed: false, finishing: false });
-                panel.add_css_class("listening");
-                entry.set_placeholder_text(Some(LISTENING));
+                show_listening(hint);
+                state.borrow_mut().message =
+                    Some(Message { place, ears: ears.clone(), by_name: true, opened, typed: false, finishing: false });
                 return;
             }
             // Everything else is about a message: only wanted if it's still the one being spoken.
             if !state.borrow().message.as_ref().is_some_and(|message| message.ears == *ears) {
+                return;
+            }
+            if event == "level" {
+                levels.borrow_mut().extend(words.split(' ').filter_map(|level| level.parse::<f64>().ok()));
                 return;
             }
             if event == "typed" {
@@ -403,6 +511,23 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 return;
             }
             let Some(message) = message_over() else { return };
+            // A message to type somewhere: into the place you were in, or "Hey Voks, type …" anywhere.
+            // "Question, …" is for voks after all.
+            let question = after_word(words, "question");
+            let to_type = after_word(words, "type").filter(|_| message.by_name && message.place.is_none());
+            match (event, &message.place, to_type) {
+                ("ask", Some(_), _) if question.is_none() => {
+                    deliver(message.place, words.to_string());
+                    return;
+                }
+                ("ask", None, Some(to_type)) => {
+                    deliver(None, to_type.to_string());
+                    return;
+                }
+                ("ask", Some(_), _) => open(), // the real box, with the keyboard and a screenshot
+                _ => {}
+            }
+            let words = question.filter(|_| message.place.is_some()).unwrap_or(words);
             match event {
                 "ask" => {
                     answer.set_reveal_child(false);
@@ -413,11 +538,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                         entry.emit_activate(); // the same as pressing Enter
                     }
                 }
-                "kept" => {
-                    add_words(&entry, words);
-                    tell("It went quiet, so I stopped listening. Press Enter to send this.");
-                }
                 "nothing" if message.opened => close(), // it opened by itself, so it leaves by itself
+                "dismiss" => close(), // "never mind", "close", "no thanks"
                 "nothing" if message.by_name => {}
                 "nothing" => tell("I didn't hear any words."),
                 _ => tell(&format!("Sorry, I can't listen: {words}")),
@@ -442,8 +564,9 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     };
     // Space or the microphone button: start a message, or finish the one being spoken.
     let talk = {
-        let (panel, entry, state, follow, tell) =
-            (panel.clone(), entry.clone(), state.clone(), follow.clone(), tell.clone());
+        let (panel, entry, bars, state, follow, tell, show_listening) = (
+            panel.clone(), entry.clone(), bars.clone(), state.clone(), follow.clone(), tell.clone(), show_listening.clone(),
+        );
         move || {
             if state.borrow().busy {
                 return; // still answering the last question
@@ -453,6 +576,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                     message.finishing = true;
                     message.ears.finish();
                     panel.remove_css_class("listening");
+                    bars.set_visible(false);
                     entry.set_placeholder_text(Some("Writing it down…"));
                 }
                 return;
@@ -460,9 +584,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             match Ears::open(Listen::ToDictation) {
                 Ok(ears) => {
                     state.borrow_mut().message =
-                        Some(Message { ears: ears.clone(), by_name: false, opened: false, typed: false, finishing: false });
-                    panel.add_css_class("listening");
-                    entry.set_placeholder_text(Some(LISTENING));
+                        Some(Message { place: None, ears: ears.clone(), by_name: false, opened: false, typed: false, finishing: false });
+                    show_listening(LISTENING);
                     glib::spawn_future_local(follow(ears));
                 }
                 Err(problem) => tell(&format!("Sorry, I {problem}")),
@@ -490,6 +613,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     {
         let (window, panel, bar, answer, reply, state) =
             (window.clone(), panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone());
+        let show_listening = show_listening.clone();
         entry.connect_activate(move |entry| {
             let question = entry.text().trim().to_string();
             if question.is_empty() || state.borrow().busy {
@@ -512,6 +636,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             let (panel, bar, answer, reply, state, entry) =
                 (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone(), entry.clone());
             // An async block: code that can pause at `.await` without freezing the window.
+            let show_listening = show_listening.clone();
             glib::spawn_future_local(async move {
                 // A follow-up: the screen may have changed since the last question ("I clicked it, now
                 // what?"), so look again. Our own box blinks out for a moment to stay off the picture.
@@ -554,9 +679,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                 if let Some(ears) = follow_up.filter(|_| window.is_visible() && !panel.has_css_class("hidden")) {
                     ears.more();
                     state.borrow_mut().message =
-                        Some(Message { ears, by_name: true, opened: false, typed: false, finishing: false });
-                    panel.add_css_class("listening");
-                    entry.set_placeholder_text(Some("Anything else? I'm listening…"));
+                        Some(Message { place: None, ears, by_name: true, opened: false, typed: false, finishing: false });
+                    show_listening("Anything else? I'm listening…");
                 }
             });
         });
@@ -618,6 +742,27 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         open();
     }
     Rc::new(toggle)
+}
+
+/// If `text` starts with `word`, gives what comes after it: "Question, why?" and "question" give "why?".
+fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.get(word.len()..).filter(|_| text[..word.len()].eq_ignore_ascii_case(word))?;
+    let words = rest.trim_start_matches([' ', ',', ':', '.']);
+    (words.len() < rest.len() && !words.is_empty()).then_some(words) // "typed it" doesn't start with "type"
+}
+
+/// Sound bars, one per level (0 to 100), centered; a quiet one is a dot.
+fn draw_bars(pen: &cairo::Context, height: f64, levels: &VecDeque<f64>) {
+    set_color(pen, ACCENT, 1.0);
+    pen.set_line_width(4.0);
+    pen.set_line_cap(cairo::LineCap::Round);
+    for (at, level) in levels.iter().take(BARS).enumerate() {
+        let x = at as f64 * 7.0 + 3.5;
+        let half = level / 100.0 * (height - 8.0) / 2.0 + 0.1;
+        pen.move_to(x, height / 2.0 - half);
+        pen.line_to(x, height / 2.0 + half);
+    }
+    let _ = pen.stroke();
 }
 
 /// Put spoken words in the box, after anything already typed there.
@@ -868,6 +1013,15 @@ mod tests {
         assert_eq!(box_top(Some(Rect::sized(100.0, 900.0, 400.0, 500.0)), 1440), 900 - 16 - 76 - 70);
         // region fills the screen: nowhere to go, keep the usual spot
         assert_eq!(box_top(Some(Rect::sized(0.0, 0.0, 2560.0, 1440.0)), 1440), 220);
+    }
+
+    #[test]
+    fn finds_what_comes_after_a_word() {
+        assert_eq!(after_word("Question, why?", "question"), Some("why?"));
+        assert_eq!(after_word("type hello there", "type"), Some("hello there"));
+        assert_eq!(after_word("typed it", "type"), None);
+        assert_eq!(after_word("type", "type"), None);
+        assert_eq!(after_word("é", "type"), None); // shorter, and not plain letters: no panic
     }
 
     #[test]
