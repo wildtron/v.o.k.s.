@@ -12,6 +12,11 @@
 //!
 //! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
 //! no tools, no thinking and one shrunk screenshot, about 2,100 tokens.
+//!
+//! How the pieces fit: GTK runs an *event loop*. `build()` makes the windows once and hooks up
+//! closures ("when Enter is pressed, do this"); after that, GTK calls them as things happen.
+//! Many closures need the same widgets and the same `State`, which is why you'll see a lot of
+//! `.clone()`: each closure gets its own handle to the same thing (see `build()`).
 
 use base64::Engine;
 use gtk4 as gtk;
@@ -20,19 +25,22 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use screen_ink::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, to_screen, ACCENT};
+use screen_ink::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
+use screen_ink::{Rect, ACCENT, BLACK};
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::Duration;
 
 const MODEL: &str = "sonnet";
-const SHOT_W: u32 = 960; // screenshot width sent: keeps pointing accurate at ~700 image tokens
+const SHOT_WIDTH: u32 = 960; // screenshot width sent: keeps pointing accurate at ~700 image tokens
 const HISTORY: usize = 3; // earlier questions and answers sent along, for follow-ups
 const EASE_MS: u32 = 420; // length of the morph; matches the CSS below
 const APP_ID: &str = "gdn.sjf.ScreenInk"; // one copy per login: running it again pokes that copy
 const REGION_FILE: &str = "screen-ink.region"; // `--region` leaves the outlined part here for the running copy
+const BOX_TOP: i32 = 220; // where the box's window sits when there's no region to dodge
 
 const CSS: &str = "
 window { background: transparent; }
@@ -52,14 +60,15 @@ window { background: transparent; }
 .reply { color: #e8e8ee; font-size: 18px; margin: 4px 4px 6px; }
 ";
 
-fn prompt(shot_w: u32, region: bool) -> String {
-    let what = if region {
+/// The instructions Claude gets before every question.
+fn prompt(shot_width: u32, of_region: bool) -> String {
+    let what = if of_region {
         "the part of the user's screen they outlined (their question is most likely about it)"
     } else {
         "the user's screen"
     };
     format!(
-        "You are a helpful assistant answering any question, on any topic. You also get a {shot_w}px-wide
+        "You are a helpful assistant answering any question, on any topic. You also get a {shot_width}px-wide
 screenshot of {what}: use it only when the question is about something on screen.
 Answer in plain, everyday words, usually 1-3 short sentences; longer only if the question needs it.
 When pointing helps, add shapes in screenshot pixels: circle:X,Y,R:label | box:X1,Y1,X2,Y2:label |
@@ -69,27 +78,30 @@ arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let region = args.iter().any(|a| a == "--region");
-    let start_open = region || args.iter().any(|a| a == "--toggle");
-    let output = args.iter().position(|a| a == "--output").and_then(|i| args.get(i + 1)).cloned();
+    let pick_region = args.iter().any(|arg| arg == "--region");
+    let start_open = pick_region || args.iter().any(|arg| arg == "--toggle");
+    // The word after "--output", if there is one.
+    let output = args.iter().position(|arg| arg == "--output").and_then(|at| args.get(at + 1)).cloned();
     screen_ink::preload_layer_shell(); // restarts this program once, so pick the region after it
 
-    if region {
+    if pick_region {
         // Outline part of a screen the way screenshot tools do: dark outside, clear inside.
-        let (r, g, b) = ACCENT;
-        let border = format!("{:02x}{:02x}{:02x}ff", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
+        // slurp wants colors as hex "rrggbbaa", so turn the 0.0-1.0 coral into 0-255.
+        let (red, green, blue) = ACCENT;
+        let hex = |part: f64| format!("{:02x}", (part * 255.0) as u8);
+        let border = format!("{}{}{}ff", hex(red), hex(green), hex(blue));
         let picked = Command::new("slurp")
             .args(["-f", "%o %X %Y %W %H", "-b", "00000080", "-s", "00000000", "-w", "2", "-c", &border])
             .env_remove("LD_PRELOAD") // the layer-shell library is for our windows, not slurp's
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
             .unwrap_or_default();
         if parse_region(&picked).is_none() {
             return glib::ExitCode::SUCCESS; // Esc, or a click instead of a drag
         }
         // The running copy picks it up when it opens (see `open` in build()).
-        if let Err(e) = std::fs::write(run_file(REGION_FILE), picked) {
-            eprintln!("screen-ink: could not save the region: {e}");
+        if let Err(problem) = std::fs::write(run_file(REGION_FILE), picked) {
+            eprintln!("screen-ink: could not save the region: {problem}");
             return glib::ExitCode::FAILURE;
         }
     }
@@ -97,11 +109,13 @@ fn main() -> glib::ExitCode {
     // GTK keeps one copy per app id. Starting it again (Mod+/ runs `screen-ink --toggle`)
     // just sends "activate" to the copy already running, and this new one exits.
     let app = gtk::Application::builder().application_id(APP_ID).build();
+    // The toggle function, once the box is built. Read inside out: a function (`dyn Fn()`),
+    // shared (`Rc`), maybe not made yet (`Option`), that we fill in later (`RefCell`), shared again.
     let toggle: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     app.connect_activate(move |app| {
         let built = toggle.borrow().clone();
         match built {
-            Some(t) => t(), // already built: open or close it
+            Some(open_or_close) => open_or_close(), // already built: open or close it
             None => *toggle.borrow_mut() = Some(build(app, output.clone(), start_open)),
         }
     });
@@ -109,27 +123,37 @@ fn main() -> glib::ExitCode {
 }
 
 /// Everything the box needs to remember between events.
+///
+/// It's shared as `Rc<RefCell<State>>`: `Rc` lets many closures hold it, `RefCell` lets them
+/// change it. `.borrow()` reads it, `.borrow_mut()` changes it (one at a time, checked as it runs).
 struct State {
-    screen: String,               // which screen the box is on, like "DP-4"
-    shot: Option<Vec<u8>>,        // screenshot taken when the box opened
-    busy: bool,                   // waiting for an answer
-    history: Vec<(String, String)>,
-    region: Option<(i32, i32, i32, i32)>, // the outlined part of the screen, if any: x, y, width, height
+    screen: String,                 // which screen the box is on, like "DP-4"
+    screenshot: Option<Vec<u8>>,    // PNG taken when the box opened
+    busy: bool,                     // waiting for an answer
+    history: Vec<(String, String)>, // earlier (question, answer) pairs
+    region: Option<Rect>,           // the outlined part of the screen, if any
 }
 
 /// Make the (hidden) box. Returns the function that opens or closes it.
 fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc<dyn Fn()> {
-    let win = gtk::ApplicationWindow::new(app);
-    make_overlay(&win);
-    win.set_anchor(Edge::Top, true); // top only: centered left-right, like Spotlight
-    win.set_margin(Edge::Top, 220);
+    let window = gtk::ApplicationWindow::new(app);
+    make_overlay(&window);
+    window.set_anchor(Edge::Top, true); // top only: centered left-right, like Spotlight
+    window.set_margin(Edge::Top, BOX_TOP);
     screen_ink::add_css(CSS);
 
     let first = pinned.clone().or_else(focused_screen).unwrap_or_else(|| "DP-4".into());
-    put_on_screen(&win, &first);
-    let st = Rc::new(RefCell::new(State { screen: first, shot: None, busy: false, history: vec![], region: None }));
+    put_on_screen(&window, &first);
+    let state = Rc::new(RefCell::new(State {
+        screen: first,
+        screenshot: None,
+        busy: false,
+        history: vec![],
+        region: None,
+    }));
 
-    // The veil: dims everything outside the outlined region while you ask about it. Clicks pass through.
+    // The veil: a second, full-screen window under the box. It dims everything outside the
+    // outlined region while you ask about it. Clicks pass through it.
     let veil = gtk::ApplicationWindow::new(app);
     make_overlay(&veil);
     for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
@@ -137,17 +161,18 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     }
     veil.set_exclusive_zone(-1);
     veil.set_keyboard_mode(KeyboardMode::None);
-    let veil_area = gtk::DrawingArea::new();
+    let veil_canvas = gtk::DrawingArea::new();
     {
-        let st = st.clone();
-        veil_area.set_draw_func(move |_, cr, w, h| {
-            if let Some(r) = st.borrow().region {
-                draw_veil(cr, w as f64, h as f64, r);
+        let state = state.clone();
+        veil_canvas.set_draw_func(move |_, pen, width, height| {
+            if let Some(region) = state.borrow().region {
+                draw_veil(pen, width as f64, height as f64, region);
             }
         });
     }
-    veil.set_child(Some(&veil_area));
+    veil.set_child(Some(&veil_canvas));
     veil.connect_map(|veil| {
+        // "map" = the window just got a real surface on screen, so its click area can be set now.
         if let Some(surface) = veil.surface() {
             surface.set_input_region(Some(&cairo::Region::create())); // empty: every click goes through
         }
@@ -158,105 +183,113 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     let entry = gtk::Entry::builder().placeholder_text("Ask anything…").hexpand(true).build();
     entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
     let gears = gtk::DrawingArea::builder().content_width(58).content_height(40).build();
-    gears.set_draw_func(|area, cr, w, h| draw_gears(cr, w as f64, h as f64, seconds(area)));
-    gears.add_tick_callback(|area, _| {
-        area.queue_draw(); // redraw every frame so the gears turn
+    gears.set_draw_func(|canvas, pen, _width, height| draw_gears(pen, height as f64, seconds(canvas)));
+    gears.add_tick_callback(|canvas, _| {
+        canvas.queue_draw(); // redraw every frame so the gears turn
         glib::ControlFlow::Continue
     });
     let label = gtk::Label::new(Some("Thinking…"));
     label.add_css_class("think");
-    let think = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
-    think.append(&gears);
-    think.append(&label);
-    let stack = gtk::Stack::builder()
+    let thinking = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    thinking.append(&gears);
+    thinking.append(&label);
+    // A Stack shows one of its children at a time: the entry ("ask") or the pill ("think").
+    let bar = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .transition_duration(220)
         .interpolate_size(true)
         .hhomogeneous(false)
         .build();
-    stack.add_named(&entry, Some("ask"));
-    stack.add_named(&think, Some("think"));
+    bar.add_named(&entry, Some("ask"));
+    bar.add_named(&thinking, Some("think"));
     let reply = gtk::Label::builder().wrap(true).xalign(0.0).max_width_chars(64).build();
     reply.add_css_class("reply");
-    let drop = gtk::Revealer::builder()
+    // A Revealer slides its child in and out: here, the answer under the bar.
+    let answer = gtk::Revealer::builder()
         .transition_type(gtk::RevealerTransitionType::SlideDown)
         .transition_duration(EASE_MS)
         .child(&reply)
         .build();
     let panel = gtk::Box::builder().orientation(gtk::Orientation::Vertical).halign(gtk::Align::Center).build();
     panel.add_css_class("panel");
-    panel.append(&stack);
-    panel.append(&drop);
-    win.set_child(Some(&panel));
+    panel.append(&bar);
+    panel.append(&answer);
+    window.set_child(Some(&panel));
 
     // Open: screenshot first (so the box never hides what you ask about), then fade in.
+    // Each closure below starts with a line of clones: its own handles to the widgets it uses.
     let open = {
-        let (win, panel, entry, st, pinned) = (win.clone(), panel.clone(), entry.clone(), st.clone(), pinned.clone());
-        let (veil, veil_area) = (veil.clone(), veil_area.clone());
+        let (window, panel, entry, state, pinned) =
+            (window.clone(), panel.clone(), entry.clone(), state.clone(), pinned.clone());
+        let (veil, veil_canvas) = (veil.clone(), veil_canvas.clone());
         move || {
             // `--region` left an outlined part of a screen: open there, and dim the rest.
+            // The file is used once, then removed, so a later Mod+/ asks about the whole screen.
             let file = run_file(REGION_FILE);
-            let region = std::fs::read_to_string(&file).ok().and_then(|s| parse_region(&s));
+            let picked = std::fs::read_to_string(&file).ok().and_then(|text| parse_region(&text));
             let _ = std::fs::remove_file(&file);
-            let target = match &region {
+            let target_screen = match &picked {
                 Some((name, _)) => Some(name.clone()),
                 None if pinned.is_none() => focused_screen(),
-                None => None,
+                None => None, // --output pinned it to one screen
             };
-            if let Some(name) = target {
-                if put_on_screen(&win, &name) {
-                    st.borrow_mut().screen = name;
+            if let Some(name) = target_screen {
+                if put_on_screen(&window, &name) {
+                    state.borrow_mut().screen = name;
                 }
             }
-            let screen = st.borrow().screen.clone();
-            st.borrow_mut().shot = grab(&screen); // before the veil and the box show up
-            st.borrow_mut().region = region.map(|(_, r)| r);
-            let screen_h = st.borrow().shot.as_deref().and_then(png_size).map_or(1440, |(_, h)| h);
-            win.set_margin(Edge::Top, box_top(st.borrow().region, screen_h));
-            win.set_visible(false); // shown again after the veil, so the box stays on top of it
-            if st.borrow().region.is_some() {
+            let screen = state.borrow().screen.clone();
+            state.borrow_mut().screenshot = grab(&screen); // before the veil and the box show up
+            state.borrow_mut().region = picked.map(|(_, region)| region);
+            let screen_height = state.borrow().screenshot.as_deref().and_then(png_size).map_or(1440, |(_, height)| height);
+            window.set_margin(Edge::Top, box_top(state.borrow().region, screen_height));
+            window.set_visible(false); // shown again after the veil, so the box stays on top of it
+            if state.borrow().region.is_some() {
                 put_on_screen(&veil, &screen);
                 veil.set_visible(true);
-                veil_area.queue_draw();
+                veil_canvas.queue_draw();
             } else {
                 veil.set_visible(false);
             }
             panel.add_css_class("hidden");
-            win.set_keyboard_mode(KeyboardMode::Exclusive); // type right away
-            win.set_visible(true);
-            let p = panel.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(16), move || p.remove_css_class("hidden"));
+            window.set_keyboard_mode(KeyboardMode::Exclusive); // type right away
+            window.set_visible(true);
+            // One frame later, drop "hidden" so the CSS fades the box in.
+            let fading_in = panel.clone();
+            glib::timeout_add_local_once(Duration::from_millis(16), move || fading_in.remove_css_class("hidden"));
             entry.grab_focus();
         }
     };
     // Close: fade out, then really hide and give the keyboard back.
     let close = {
-        let (win, panel, drop, entry, veil, st) = (win.clone(), panel.clone(), drop.clone(), entry.clone(), veil.clone(), st.clone());
+        let (window, panel, answer, entry, veil, state) =
+            (window.clone(), panel.clone(), answer.clone(), entry.clone(), veil.clone(), state.clone());
         move || {
             panel.add_css_class("hidden");
             veil.set_visible(false);
-            st.borrow_mut().region = None;
-            win.set_keyboard_mode(KeyboardMode::None);
-            let (win, drop, entry) = (win.clone(), drop.clone(), entry.clone());
-            glib::timeout_add_local_once(std::time::Duration::from_millis(210), move || {
-                win.set_visible(false);
-                drop.set_reveal_child(false);
+            state.borrow_mut().region = None;
+            window.set_keyboard_mode(KeyboardMode::None);
+            let (window, answer, entry) = (window.clone(), answer.clone(), entry.clone());
+            glib::timeout_add_local_once(Duration::from_millis(210), move || {
+                window.set_visible(false);
+                answer.set_reveal_child(false);
                 entry.set_text("");
             });
         }
     };
     let toggle = {
-        let (win, panel, veil, open, close) = (win.clone(), panel.clone(), veil.clone(), open.clone(), close.clone());
+        let (window, panel, veil, open, close) = (window.clone(), panel.clone(), veil.clone(), open.clone(), close.clone());
         move || {
-            let shown = win.is_visible() && !panel.has_css_class("hidden");
-            if !run_file(REGION_FILE).exists() {
-                if shown { close() } else { open() }
-            } else if shown {
+            let showing = window.is_visible() && !panel.has_css_class("hidden");
+            let new_region = run_file(REGION_FILE).exists(); // Mod+Shift+/ always opens, never closes
+            if !new_region {
+                if showing { close() } else { open() }
+            } else if showing {
                 // Mod+Shift+/ while open: open on the new region, once the old veil is off the screenshot.
                 veil.set_visible(false);
-                win.set_visible(false);
+                window.set_visible(false);
                 let open = open.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || open());
+                glib::timeout_add_local_once(Duration::from_millis(120), move || open());
             } else {
                 open()
             }
@@ -265,27 +298,29 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
 
     // Enter: morph the bar into the Thinking pill, ask in the background, then morph back.
     {
-        let (panel, stack, drop, reply, st) = (panel.clone(), stack.clone(), drop.clone(), reply.clone(), st.clone());
+        let (panel, bar, answer, reply, state) = (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone());
         entry.connect_activate(move |entry| {
-            let q = entry.text().trim().to_string();
-            if q.is_empty() || st.borrow().busy {
+            let question = entry.text().trim().to_string();
+            if question.is_empty() || state.borrow().busy {
                 return;
             }
-            st.borrow_mut().busy = true;
+            state.borrow_mut().busy = true;
             entry.set_text("");
-            drop.set_reveal_child(false);
-            stack.set_visible_child_name("think");
+            answer.set_reveal_child(false);
+            bar.set_visible_child_name("think");
             panel.add_css_class("thinking");
-            let (shot, screen, history, region) = {
-                let s = st.borrow();
-                (s.shot.clone(), s.screen.clone(), s.history.clone(), s.region)
+            // Copy out what the question needs, so the other thread doesn't touch `state`.
+            let (screenshot, screen, history, region) = {
+                let now = state.borrow();
+                (now.screenshot.clone(), now.screen.clone(), now.history.clone(), now.region)
             };
-            let (panel, stack, drop, reply, st, entry) =
-                (panel.clone(), stack.clone(), drop.clone(), reply.clone(), st.clone(), entry.clone());
+            let (panel, bar, answer, reply, state, entry) =
+                (panel.clone(), bar.clone(), answer.clone(), reply.clone(), state.clone(), entry.clone());
+            // An async block: code that can pause at `.await` without freezing the window.
             glib::spawn_future_local(async move {
-                let q2 = q.clone();
+                let asked = question.clone();
                 // The slow part runs on another thread so the animation keeps going.
-                let result = gtk::gio::spawn_blocking(move || ask(&q2, &history, shot.as_deref(), region))
+                let result = gtk::gio::spawn_blocking(move || ask(&asked, &history, screenshot.as_deref(), region))
                     .await
                     .unwrap_or_else(|_| Err("the question thread crashed".into()));
                 let text = match result {
@@ -293,18 +328,18 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                         if !shapes.is_empty() {
                             draw_on_screen(&screen, &shapes);
                         }
-                        st.borrow_mut().history.push((q.clone(), text.clone()));
+                        state.borrow_mut().history.push((question.clone(), text.clone()));
                         text
                     }
-                    Err(e) => format!("Sorry, that failed: {e}"),
+                    Err(problem) => format!("Sorry, that failed: {problem}"),
                 };
-                st.borrow_mut().busy = false;
+                state.borrow_mut().busy = false;
                 panel.remove_css_class("thinking"); // the pill grows back to the full bar…
-                stack.set_visible_child_name("ask");
-                reply.set_text(&format!("{q}\n→ {text}"));
-                let drop = drop.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(EASE_MS as u64 / 2), move || {
-                    drop.set_reveal_child(true) // …then the answer slides down
+                bar.set_visible_child_name("ask");
+                reply.set_text(&format!("{question}\n→ {text}"));
+                let answer = answer.clone();
+                glib::timeout_add_local_once(Duration::from_millis(EASE_MS as u64 / 2), move || {
+                    answer.set_reveal_child(true) // …then the answer slides down
                 });
                 entry.grab_focus();
             });
@@ -312,19 +347,20 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
     }
 
     let keys = gtk::EventControllerKey::new();
-    let close2 = close.clone();
+    let close_on_escape = close.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         if key == gdk::Key::Escape {
-            close2();
-            return glib::Propagation::Stop;
+            close_on_escape();
+            return glib::Propagation::Stop; // handled: don't pass Esc on to the entry
         }
         glib::Propagation::Proceed
     });
-    win.add_controller(keys);
+    window.add_controller(keys);
+    // Show each window once so it's set up, then hide it until it's wanted.
     veil.present();
     veil.set_visible(false);
-    win.present();
-    win.set_visible(false);
+    window.present();
+    window.set_visible(false);
     if start_open {
         open();
     }
@@ -332,86 +368,111 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
 }
 
 /// Seconds since the program started, from the frame clock: drives the gear animation.
-fn seconds(area: &gtk::DrawingArea) -> f64 {
-    area.frame_clock().map(|c| c.frame_time() as f64 / 1e6).unwrap_or(0.0)
+fn seconds(canvas: &gtk::DrawingArea) -> f64 {
+    canvas.frame_clock().map(|clock| clock.frame_time() as f64 / 1e6).unwrap_or(0.0) // frame_time is in µs
 }
 
 // ---- the gears -------------------------------------------------------------------------------
 
 /// Two meshed gears that stay in place; each turns on its own axle, in opposite directions.
-fn draw_gears(cr: &cairo::Context, w: f64, h: f64, t: f64) {
-    let m = 2.7; // tooth size ("module"): the same on both gears, or they could not mesh
-    let (n1, n2) = (10.0, 7.0); // teeth
-    let (r1, r2) = (n1 * m / 2.0, n2 * m / 2.0); // pitch radius: where the teeth touch
-    let phi = -0.45f64; // direction from the big gear to the small one (tilted up a little)
-    let c1 = (r1 + m + 1.0, h - (r1 + m + 1.0)); // big gear sits bottom-left
-    let c2 = (c1.0 + (r1 + r2) * phi.cos(), c1.1 + (r1 + r2) * phi.sin());
-    let a1 = t * 2.0 * PI / 3.0; // big gear: one turn every 3 seconds
-    // Small gear: turns the other way, faster by n1/n2, offset half a tooth so teeth fit gaps.
-    let a2 = phi + PI + PI / n2 - (a1 - phi) * n1 / n2;
-    cr.set_source_rgb(0.85, 0.85, 0.88);
-    gear(cr, c1, r1, m, n1 as usize, a1);
-    gear(cr, c2, r2, m, n2 as usize, a2);
-    let _ = (w, cr.fill());
+///
+/// Gear words: the *pitch radius* is where two gears' teeth meet; the *module* is the tooth size.
+/// Two gears only mesh if their modules match, and then pitch radius = teeth × module / 2.
+fn draw_gears(pen: &cairo::Context, height: f64, seconds: f64) {
+    let module = 2.7;
+    let (big_teeth, small_teeth) = (10.0, 7.0);
+    let (big_radius, small_radius) = (big_teeth * module / 2.0, small_teeth * module / 2.0);
+    let tilt = -0.45f64; // direction from the big gear to the small one: up and to the right a little
+    let margin = big_radius + module + 1.0; // room for the big gear's teeth
+    let big_center = (margin, height - margin); // big gear sits bottom-left
+    // The small gear's center is exactly both pitch radii away, so the teeth just touch.
+    let apart = big_radius + small_radius;
+    let small_center = (big_center.0 + apart * tilt.cos(), big_center.1 + apart * tilt.sin());
+    let big_angle = seconds * 2.0 * PI / 3.0; // one turn every 3 seconds
+    // The small gear turns the other way (minus), faster by big_teeth / small_teeth, so the teeth
+    // roll together. It starts facing the big gear (tilt + PI), half a tooth over (PI / small_teeth),
+    // so its teeth fall into the big gear's gaps instead of hitting its teeth.
+    let small_angle = tilt + PI + PI / small_teeth - (big_angle - tilt) * big_teeth / small_teeth;
+    pen.set_source_rgb(0.85, 0.85, 0.88);
+    gear(pen, big_center, big_radius, module, big_teeth as usize, big_angle);
+    gear(pen, small_center, small_radius, module, small_teeth as usize, small_angle);
+    let _ = pen.fill();
 }
 
 /// One gear outline with a hole in the middle, added to the current path.
-fn gear(cr: &cairo::Context, (cx, cy): (f64, f64), r: f64, m: f64, teeth: usize, angle: f64) {
-    let (tip, root) = (r + 0.85 * m, r - m); // short, sturdy teeth
-    let step = 2.0 * PI / teeth as f64;
-    let pt = |rad: f64, a: f64| (cx + rad * a.cos(), cy + rad * a.sin());
-    for k in 0..teeth {
-        let c = angle + k as f64 * step; // middle of this tooth
-        let (wr, wt) = (step * 0.3, step * 0.2); // half-width at the root and at the tip
-        let p = [pt(root, c - wr), pt(tip, c - wt), pt(tip, c + wt), pt(root, c + wr)];
-        if k == 0 { cr.move_to(p[0].0, p[0].1) } else { cr.line_to(p[0].0, p[0].1) }
-        for q in &p[1..] {
-            cr.line_to(q.0, q.1);
+fn gear(pen: &cairo::Context, center: (f64, f64), pitch_radius: f64, module: f64, teeth: usize, angle: f64) {
+    let (center_x, center_y) = center;
+    let (tip, root) = (pitch_radius + 0.85 * module, pitch_radius - module); // short, sturdy teeth
+    let step = 2.0 * PI / teeth as f64; // angle from one tooth to the next
+    let (half_root, half_tip) = (step * 0.3, step * 0.2); // half a tooth's width at its root and its tip
+    // The point `distance` from the center, in the direction `at`.
+    let point = |distance: f64, at: f64| (center_x + distance * at.cos(), center_y + distance * at.sin());
+    for tooth in 0..teeth {
+        let middle = angle + tooth as f64 * step;
+        // Each tooth is a trapezoid: up one side, across the tip, down the other side.
+        let corners = [
+            point(root, middle - half_root),
+            point(tip, middle - half_tip),
+            point(tip, middle + half_tip),
+            point(root, middle + half_root),
+        ];
+        let (first_x, first_y) = corners[0];
+        if tooth == 0 { pen.move_to(first_x, first_y) } else { pen.line_to(first_x, first_y) }
+        for &(x, y) in &corners[1..] {
+            pen.line_to(x, y);
         }
-        cr.arc(cx, cy, root, c + wr, c + step - wr); // along the root to the next tooth
+        // Along the root circle to where the next tooth starts.
+        pen.arc(center_x, center_y, root, middle + half_root, middle + step - half_root);
     }
-    cr.close_path();
-    cr.new_sub_path();
-    cr.arc_negative(cx, cy, r * 0.35, 0.0, -2.0 * PI); // the axle hole (drawn the other way = cut out)
+    pen.close_path();
+    // The axle hole. Drawn the other way round, so filling leaves it empty (the "nonzero" rule).
+    pen.new_sub_path();
+    pen.arc_negative(center_x, center_y, pitch_radius * 0.35, 0.0, -2.0 * PI);
 }
 
 /// Dim the whole screen except the region, and trace the region's edge.
-fn draw_veil(cr: &cairo::Context, w: f64, h: f64, (x, y, rw, rh): (i32, i32, i32, i32)) {
-    let (x, y, rw, rh) = (x as f64, y as f64, rw as f64, rh as f64);
-    cr.set_fill_rule(cairo::FillRule::EvenOdd); // the inner rectangle cuts a hole in the outer one
-    cr.rectangle(0.0, 0.0, w, h);
-    cr.rectangle(x, y, rw, rh);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.5);
-    let _ = cr.fill();
-    let (r, g, b) = ACCENT;
-    cr.set_source_rgb(r, g, b);
-    cr.set_line_width(2.0);
-    cr.rectangle(x - 1.0, y - 1.0, rw + 2.0, rh + 2.0); // just outside, so the region itself stays clear
-    let _ = cr.stroke();
+fn draw_veil(pen: &cairo::Context, width: f64, height: f64, region: Rect) {
+    // Even-odd: a spot is painted if it is inside an odd number of the rectangles. The screen is
+    // one, the region a second inside it, so the region (inside two) stays clear: a hole.
+    pen.set_fill_rule(cairo::FillRule::EvenOdd);
+    pen.rectangle(0.0, 0.0, width, height);
+    pen.rectangle(region.left, region.top, region.width(), region.height());
+    set_color(pen, BLACK, 0.5);
+    let _ = pen.fill();
+    let edge = region.grown(1.0); // just outside, so the region itself stays clear
+    set_color(pen, ACCENT, 1.0);
+    pen.set_line_width(2.0);
+    pen.rectangle(edge.left, edge.top, edge.width(), edge.height());
+    let _ = pen.stroke();
 }
 
 /// Where the box's window goes (its top margin), so the box never hides the outlined region:
-/// just under it, or just over it when there's no room under it. 220 without a region.
-fn box_top(region: Option<(i32, i32, i32, i32)>, screen_h: i32) -> i32 {
+/// just under it, or just over it when there's no room under it. BOX_TOP without a region.
+fn box_top(region: Option<Rect>, screen_height: i32) -> i32 {
     const CSS_MARGIN: i32 = 70; // .panel's margin: the bar starts this far into the window
     const BAR: i32 = 76; // the bar's height
     const ROOM: i32 = 360; // the bar plus a few lines of answer
-    let Some((_, y, _, h)) = region else { return 220 };
-    if y + h + ROOM <= screen_h {
-        y + h + 16 - CSS_MARGIN
-    } else if y - 16 - BAR - CSS_MARGIN >= 0 {
-        y - 16 - BAR - CSS_MARGIN
+    const SPACE: i32 = 16; // between the bar and the region
+    let Some(region) = region else { return BOX_TOP };
+    let (region_top, region_bottom) = (region.top as i32, region.bottom as i32);
+    if region_bottom + ROOM <= screen_height {
+        region_bottom + SPACE - CSS_MARGIN // under it
+    } else if region_top - SPACE - BAR - CSS_MARGIN >= 0 {
+        region_top - SPACE - BAR - CSS_MARGIN // over it
     } else {
-        220
+        BOX_TOP // the region fills the screen: nowhere better
     }
 }
 
 // ---- asking Claude ------------------------------------------------------------------------------
 
-/// A PNG's width and height: stored in bytes 16..24.
+/// A PNG's width and height. Every PNG stores them in bytes 16..24, as two big-endian numbers.
 fn png_size(png: &[u8]) -> Option<(i32, i32)> {
-    let at = |i: usize| png.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as i32);
-    Some((at(16)?, at(20)?))
+    let number_at = |start: usize| {
+        let bytes = png.get(start..start + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?) as i32)
+    };
+    Some((number_at(16)?, number_at(20)?))
 }
 
 /// Screenshot of one screen, as PNG bytes.
@@ -420,54 +481,59 @@ fn grab(screen: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// Cut a PNG down to `crop` (x, y, width, height), shrink it to `out_w` wide and turn it into a
-/// JPEG (fewer tokens than a full screenshot).
-fn shrink(png: &[u8], (x, y, w, h): (i32, i32, i32, i32), out_w: u32) -> Result<Vec<u8>, String> {
+/// Cut a PNG down to `crop`, shrink it to `out_width` wide and turn it into a JPEG (fewer tokens
+/// than a full screenshot). ImageMagick reads the PNG on stdin and writes the JPEG to stdout.
+fn shrink(png: &[u8], crop: Rect, out_width: u32) -> Result<Vec<u8>, String> {
+    let geometry = format!("{}x{}+{}+{}", crop.width(), crop.height(), crop.left, crop.top); // like 300x200+10+20
     let mut child = Command::new("magick")
-        .args(["-", "-crop", &format!("{w}x{h}+{x}+{y}"), "+repage", "-resize", &format!("{out_w}x")])
+        .args(["-", "-crop", &geometry, "+repage", "-resize", &format!("{out_width}x")])
         .args(["-quality", "80", "jpg:-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("magick: {e}"))?;
-    child.stdin.take().ok_or("magick: no stdin")?.write_all(png).map_err(|e| e.to_string())?;
-    Ok(child.wait_with_output().map_err(|e| e.to_string())?.stdout)
+        .map_err(|problem| format!("magick: {problem}"))?;
+    // `?` after each step: if it failed, return that error from shrink() right here.
+    child.stdin.take().ok_or("magick: no stdin")?.write_all(png).map_err(|problem| problem.to_string())?;
+    Ok(child.wait_with_output().map_err(|problem| problem.to_string())?.stdout)
 }
 
 /// Start a program without blocking, and collect it when it ends: a finished child nobody waits for
 /// stays as a zombie, and the Waybar gear (any child = busy) then spins forever.
-fn spawn_reaped(cmd: &mut Command) {
-    if let Ok(mut child) = cmd.spawn() {
+fn spawn_reaped(command: &mut Command) {
+    if let Ok(mut child) = command.spawn() {
         std::thread::spawn(move || child.wait());
     }
 }
 
 /// The claude command on the personal profile (never work), through claude-pool.
 fn claude() -> Command {
-    let mut c = Command::new("claude");
-    c.args(["--as", "personal"]);
+    let mut command = Command::new("claude");
+    command.args(["--as", "personal"]);
     // --setting-sources "" skips personal/shared/settings.json, which sets the same address for every other
     // session: claude-pool (~/.claude-profiles/common/bin/claude-pool.py) picks whichever account has quota.
-    c.env("ANTHROPIC_BASE_URL", "http://127.0.0.1:8790");
-    c
+    command.env("ANTHROPIC_BASE_URL", "http://127.0.0.1:8790");
+    command
 }
 
 /// One claude call, about the whole screen or just the outlined `region` of it.
 /// Returns the answer and shapes already in screen pixels.
-fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region: Option<(i32, i32, i32, i32)>)
+fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region: Option<Rect>)
     -> Result<(String, Vec<String>), String> {
     let png = png.ok_or("no screenshot")?;
-    let (w, h) = png_size(png).ok_or("bad screenshot")?;
+    let (screen_width, screen_height) = png_size(png).ok_or("bad screenshot")?;
     // ponytail: assumes screen scale 1 (slurp gives logical pixels, grim real ones); scale both if that changes.
-    let crop = region.unwrap_or((0, 0, w, h));
-    let out_w = (crop.2 as u32).min(SHOT_W); // a small region goes at full sharpness: better pointing
-    let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png, crop, out_w)?);
-    let past: String = history.iter().rev().take(HISTORY).rev()
-        .map(|(q, a)| format!("Earlier Q: {q}\nEarlier A: {a}\n"))
+    let crop = region.unwrap_or(Rect::sized(0.0, 0.0, screen_width as f64, screen_height as f64));
+    let shot_width = (crop.width() as u32).min(SHOT_WIDTH); // a small region goes at full sharpness: better pointing
+    let jpg = base64::engine::general_purpose::STANDARD.encode(shrink(png, crop, shot_width)?);
+    // The last few questions and answers, oldest first, so follow-ups make sense.
+    let earlier: String = history.iter().rev().take(HISTORY).rev()
+        .map(|(question, answer)| format!("Earlier Q: {question}\nEarlier A: {answer}\n"))
         .collect();
-    let msg = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+    // One user message holding the picture and the text, the way `claude --input-format stream-json` reads it.
+    let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": jpg}},
-        {"type": "text", "text": format!("{past}{question}")}]}});
+        {"type": "text", "text": format!("{earlier}{question}")}]}});
+    // The answer must come back as JSON in this shape: {"reply": "...", "shapes": ["circle:…", …]}.
     let schema = r#"{"type":"object","required":["reply","shapes"],"properties":{
         "reply":{"type":"string"},"shapes":{"type":"array","items":{"type":"string"}}}}"#;
 
@@ -475,74 +541,89 @@ fn ask(question: &str, history: &[(String, String)], png: Option<&[u8]>, region:
         .args(["-p", "--verbose", "--model", MODEL, "--input-format", "stream-json",
                "--output-format", "stream-json", "--tools", "", "--setting-sources", "",
                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"])
-        .args(["--system-prompt", &prompt(out_w, region.is_some()), "--json-schema", schema])
+        .args(["--system-prompt", &prompt(shot_width, region.is_some()), "--json-schema", schema])
         .env("MAX_THINKING_TOKENS", "0") // no thinking: fewer output tokens
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("claude: {e}"))?;
-    child.stdin.take().ok_or("claude: no stdin")?.write_all(msg.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        .map_err(|problem| format!("claude: {problem}"))?;
+    // Write the message, then let go of stdin (it closes at the end of this line): that's how claude
+    // knows the message is complete.
+    child.stdin.take().ok_or("claude: no stdin")?
+        .write_all(message.to_string().as_bytes()).map_err(|problem| problem.to_string())?;
+    let out = child.wait_with_output().map_err(|problem| problem.to_string())?;
 
-    // The last "result" line holds the answer, shaped by the schema.
+    // claude prints one JSON object per line; the last "result" one holds the answer.
     let result = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["type"] == "result")
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|line| line["type"] == "result")
         .last();
-    let Some(res) = result.filter(|r| r["is_error"] != true && r["structured_output"].is_object()) else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " ");
-        let last: String = err.chars().skip(err.chars().count().saturating_sub(200)).collect(); // last 200 chars
-        return Err(if last.is_empty() { "no answer".into() } else { last });
+    let Some(result) = result.filter(|result| result["is_error"] != true && result["structured_output"].is_object()) else {
+        let errors = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " ");
+        let last_200: String = errors.chars().skip(errors.chars().count().saturating_sub(200)).collect();
+        return Err(if last_200.is_empty() { "no answer".into() } else { last_200 });
     };
-    let o = &res["structured_output"];
-    let (k, at) = (crop.2 as f64 / out_w as f64, (crop.0 as f64, crop.1 as f64));
-    let shapes = o["shapes"].as_array().into_iter().flatten()
-        .filter_map(|s| s.as_str().and_then(|s| to_screen(s, k, at)))
+    let answer = &result["structured_output"];
+    // Claude's shapes are in the sent picture's pixels: stretch them back up and move them to the crop.
+    let scale = crop.width() / shot_width as f64;
+    let shapes = answer["shapes"].as_array().into_iter().flatten()
+        .filter_map(|shape| shape.as_str().and_then(|text| to_screen(text, scale, (crop.left, crop.top))))
         .collect();
-    Ok((o["reply"].as_str().unwrap_or("").to_string(), shapes))
+    Ok((answer["reply"].as_str().unwrap_or("").to_string(), shapes))
 }
 
 /// Ask `ink` (next to this program) to circle things on that screen.
 fn draw_on_screen(screen: &str, shapes: &[String]) {
-    let ink = std::env::current_exe().map(|p| p.with_file_name("ink")).unwrap_or_else(|_| "ink".into());
+    let ink = std::env::current_exe().map(|me| me.with_file_name("ink")).unwrap_or_else(|_| "ink".into());
     spawn_reaped(Command::new(ink).args(["--output", screen, "--secs", "40"]).args(shapes));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn finished_children_are_collected() {
         // a finished child that nobody waits for stays as a zombie, and the Waybar gear spins forever
-        super::spawn_reaped(&mut std::process::Command::new("true"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        spawn_reaped(&mut Command::new("true"));
+        std::thread::sleep(Duration::from_millis(300));
         let me = std::process::id().to_string();
-        let zombies = std::fs::read_dir("/proc").unwrap().flatten().filter(|e| {
-            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-            let f: Vec<&str> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
-            f.len() > 1 && f[0] == "Z" && f[1] == me
+        // /proc/<pid>/stat: "pid (name) STATE PARENT …". A zombie child of ours has state Z and parent = me.
+        let zombies = std::fs::read_dir("/proc").unwrap().flatten().filter(|process| {
+            let stat = std::fs::read_to_string(process.path().join("stat")).unwrap_or_default();
+            let fields: Vec<&str> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
+            fields.len() > 1 && fields[0] == "Z" && fields[1] == me
         }).count();
         assert_eq!(zombies, 0);
     }
 
     #[test]
     fn the_box_never_hides_the_region() {
-        use super::box_top;
         assert_eq!(box_top(None, 1440), 220);
         // room under the region: the bar's top (window top + 70px CSS margin) sits 16px under it
-        assert_eq!(box_top(Some((100, 100, 400, 300)), 1440), 400 + 16 - 70);
+        assert_eq!(box_top(Some(Rect::sized(100.0, 100.0, 400.0, 300.0)), 1440), 400 + 16 - 70);
         // region near the bottom: the bar's bottom sits 16px over it
-        assert_eq!(box_top(Some((100, 900, 400, 500)), 1440), 900 - 16 - 76 - 70);
+        assert_eq!(box_top(Some(Rect::sized(100.0, 900.0, 400.0, 500.0)), 1440), 900 - 16 - 76 - 70);
         // region fills the screen: nowhere to go, keep the usual spot
-        assert_eq!(box_top(Some((0, 0, 2560, 1440)), 1440), 220);
+        assert_eq!(box_top(Some(Rect::sized(0.0, 0.0, 2560.0, 1440.0)), 1440), 220);
+    }
+
+    #[test]
+    fn reads_png_size() {
+        let mut png = vec![0u8; 24];
+        png[16..20].copy_from_slice(&2560u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1440u32.to_be_bytes());
+        assert_eq!(png_size(&png), Some((2560, 1440)));
+        assert_eq!(png_size(&png[..20]), None); // cut short: no panic, just nothing
     }
 
     #[test]
     fn claude_goes_through_the_pool() {
-        let c = super::claude();
-        let url = c.get_envs().find(|(k, _)| *k == "ANTHROPIC_BASE_URL").and_then(|(_, v)| v);
-        assert_eq!(url.and_then(|v| v.to_str()), Some("http://127.0.0.1:8790"));
+        let command = claude();
+        let url = command.get_envs().find(|(name, _)| *name == "ANTHROPIC_BASE_URL").and_then(|(_, value)| value);
+        assert_eq!(url.and_then(|value| value.to_str()), Some("http://127.0.0.1:8790"));
     }
 }

@@ -31,9 +31,13 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/screen-ink.rs`.
 
 | File | What to look at |
 |---|---|
-| `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
+| `src/lib.rs` | `enum Shape` and `parse()`: turning text into a Rust enum, with `Result` for bad input. `struct Rect` with its `impl` block: a small type with methods. `set_color()`: what the "pen" is. The tests at the bottom (`cargo test`). `make_overlay()`: a "layer shell" window floats above all other windows. |
 | `src/bin/ink.rs` | `main()`: reading arguments by hand. `draw()`: a `match` on each shape, drawing with cairo. `label_pos()`: keeping labels on screen (tested). `set_input_region`: making clicks pass through. |
-| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (win, panel) = (win.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
+| `src/bin/screen-ink.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
+
+Names in the code say what things are: `pen` is cairo's drawing context (examples online call it `cr`),
+`canvas` is a GTK drawing area, and a `Rect` has a `left`, `top`, `right` and `bottom`.
+Every file starts with a few lines on how it works; read those first.
 
 Things worth knowing:
 
