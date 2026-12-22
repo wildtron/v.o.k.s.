@@ -13,6 +13,11 @@
 //!   voks --region          (Mod+Shift+/) drag over part of a screen first, like a screenshot
 //!                                tool: the rest stays dimmed while you ask about that part
 //!
+//!   voks --mute                  stop listening for "Hey Voks", or start again
+//!
+//! Say "Hey Voks" (or "Voks, …") and it opens by itself; ask, and the answer comes. Listening happens
+//! on this machine only (src/wake.py); Claude is asked only once there's a question.
+//!
 //! Each question goes to a fresh, small `claude` run on the personal profile: a short prompt,
 //! no tools, no thinking and one shrunk screenshot, about 2,100 tokens.
 //!
@@ -28,7 +33,7 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
-use voks::voice::{enough_words, Recording};
+use voks::voice::{enough_words, off_switch, toggle_mute, wake_listener, Recording};
 use voks::{focused_screen, make_overlay, parse_region, put_on_screen, run_file, set_color, to_screen};
 use voks::{Rect, ACCENT, BLACK};
 use std::cell::{Cell, RefCell};
@@ -85,6 +90,15 @@ arrow:X1,Y1,X2,Y2:label (labels 2-5 words). Otherwise leave shapes empty."
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--mute") {
+        return match toggle_mute() {
+            Ok(()) => glib::ExitCode::SUCCESS,
+            Err(problem) => {
+                eprintln!("voks: could not change the mute switch: {problem}");
+                glib::ExitCode::FAILURE
+            }
+        };
+    }
     let pick_region = args.iter().any(|arg| arg == "--region");
     let start_open = pick_region || args.iter().any(|arg| arg == "--toggle");
     // The word after "--output", if there is one.
@@ -145,6 +159,7 @@ struct State {
 /// Where dictation is: each tap of Space moves it one step on.
 enum Voice {
     Off,
+    Called { opened: bool }, // someone said "Hey Voks"; the question is coming. Did that open the box?
     Listening(Recording), // the microphone is on
     Writing(u32),         // the microphone is off, and the words of the recording with this id are on their way
 }
@@ -323,9 +338,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                         match words {
                             Ok(words) if words.is_empty() => tell("I didn't hear any words."),
                             Ok(words) => {
-                                // After anything already typed (the microphone button works then too).
-                                entry.set_text(format!("{} {words}", entry.text().trim()).trim());
-                                entry.set_position(-1); // cursor at the end
+                                add_words(&entry, &words);
                                 if enough_words(&words) {
                                     entry.emit_activate(); // the same as pressing Enter
                                 }
@@ -334,7 +347,7 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
                         }
                     });
                 }
-                writing => state.borrow_mut().voice = writing, // nothing to do but wait: put it back
+                waiting => state.borrow_mut().voice = waiting, // nothing to do but wait: put it back
             }
         }
     };
@@ -348,7 +361,8 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             match step {
                 Voice::Off => return false,
                 Voice::Listening(recording) => recording.cancel(),
-                Voice::Writing(_) => {} // the words still come, but `talk` sees they're not wanted
+                // The words still come, but whoever gets them sees they're not wanted.
+                Voice::Writing(_) | Voice::Called { .. } => {}
             }
             true
         }
@@ -390,6 +404,61 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
             }
         }
     };
+
+    // "Hey Voks": what to do with each line wake.py prints.
+    let heard = {
+        let (window, panel, entry, state) = (window.clone(), panel.clone(), entry.clone(), state.clone());
+        let (open, close, hush) = (open.clone(), close.clone(), hush.clone());
+        move |line: &str| {
+            if line == "wake" {
+                if state.borrow().busy || !matches!(state.borrow().voice, Voice::Off) {
+                    return; // already answering or listening
+                }
+                let opened = !window.is_visible() || panel.has_css_class("hidden");
+                if opened {
+                    open();
+                }
+                state.borrow_mut().voice = Voice::Called { opened };
+                panel.add_css_class("listening");
+                entry.set_placeholder_text(Some("Yes? I'm listening… Esc to cancel"));
+                return;
+            }
+            // "ask …" or "nothing": only wanted if we're still waiting (Esc may have ended it).
+            let Voice::Called { opened } = state.borrow().voice else { return };
+            hush();
+            if let Some(question) = line.strip_prefix("ask ") {
+                add_words(&entry, question);
+                entry.emit_activate(); // the same as pressing Enter
+            } else if opened {
+                close(); // it opened by itself for nothing, so it leaves by itself too
+            }
+        }
+    };
+    // Keep the listener running, unless it's switched off.
+    glib::spawn_future_local(async move {
+        loop {
+            if off_switch().exists() {
+                glib::timeout_future_seconds(1).await;
+                continue;
+            }
+            match wake_listener() {
+                Ok(listener) => {
+                    if let Some(output) = listener.stdout_pipe() {
+                        let lines = gtk::gio::DataInputStream::new(&output);
+                        // `.await` waits for the next line without freezing the window.
+                        while let Ok(Some(line)) = lines.read_line_utf8_future(glib::Priority::DEFAULT).await {
+                            heard(&line);
+                        }
+                    }
+                    heard("nothing"); // it ended: don't leave the box waiting for a question
+                }
+                Err(problem) => eprintln!("voks: can't listen for \"Hey Voks\": {problem}"),
+            }
+            if !off_switch().exists() {
+                glib::timeout_future_seconds(30).await; // it broke (no microphone?): try again in a while
+            }
+        }
+    });
 
     // Enter: morph the bar into the Thinking pill, ask in the background, then morph back.
     {
@@ -491,6 +560,12 @@ fn build(app: &gtk::Application, pinned: Option<String>, start_open: bool) -> Rc
         open();
     }
     Rc::new(toggle)
+}
+
+/// Put spoken words in the box, after anything already typed there.
+fn add_words(entry: &gtk::Entry, words: &str) {
+    entry.set_text(format!("{} {words}", entry.text().trim()).trim());
+    entry.set_position(-1); // cursor at the end
 }
 
 /// Seconds since the program started, from the frame clock: drives the gear animation.

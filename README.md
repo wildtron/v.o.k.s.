@@ -7,6 +7,8 @@ Two small Rust programs that let Claude help you on screen.
 - **`voks`**: a Spotlight-style ask box. Press **Mod+/**, type any question, press Enter.
   The bar morphs into a "Thinking" pill with turning gears, then grows back with the answer.
   **Esc** closes it.
+  Or say **"Hey Voks"** and ask out loud: it opens, listens and answers. `voks --mute` (or a middle-click
+  on the Waybar icon) stops it listening for its name, and starts it again.
   **Space** in the empty box starts dictation, like `/voice tap` in Claude Code: talk, then tap Space
   again to send. Or click the microphone. Your voice stays on this machine and costs no tokens.
   **Mod+Shift+/** first lets you drag over part of a screen, like a screenshot tool. The rest stays
@@ -40,6 +42,7 @@ Start with `src/lib.rs`, then `src/bin/ink.rs`, then `src/bin/voks.rs`.
 | `src/bin/voks.rs` | `build()`: GTK widgets, and closures that capture clones of them (`let (window, panel) = (window.clone(), panel.clone())`). `Rc<RefCell<State>>`: shared state you can change from many closures. `spawn_blocking` + `.await`: the slow Claude call runs on another thread while the gears keep turning. `draw_gears()`: the gear math. The veil and `draw_veil()`: dimming all but the outlined region (an even-odd fill cuts the hole). |
 | `src/voice.rs` | `Recording`: a struct that owns two running programs and a thread. `stop(mut self)` takes the recording itself, so Rust won't let you use it after it's stopped. |
 | `src/dictate.py` | The speech-to-text part, in 30 lines of Python. |
+| `src/wake.py` | "Hey Voks": `called()` decides if something was meant for voks, `Listener` follows the sound piece by piece. |
 
 Names in the code say what things are: `pen` is cairo's drawing context (examples online call it `cr`),
 `canvas` is a GTK drawing area, and a `Rect` has a `left`, `top`, `right` and `bottom`.
@@ -59,5 +62,8 @@ Things worth knowing:
 - **Dictation:** `pw-record` records the default microphone and Whisper (`small.en`, on the CPU) writes it down
   in about a second. `uv` fetches Whisper by itself the first time (about 460 MB with the model). Fewer than
   three words are put in the box but not sent. The microphone goes off by itself after 10 minutes at most.
+- **"Hey Voks":** a small speech detector runs all the time (about 0.2% of a CPU core in a quiet room); Whisper wakes
+  up only when someone talks. The name has to come first: "I think Voks can…" and "Voks is…" are about it, not to it.
+  No sound is saved or sent; Claude gets only the words of a question. Takes about 550 MB of memory.
 - **Tokens:** each question is one `claude --as personal -p` run with a short prompt, no tools,
   no thinking and a 960px screenshot. That's about 2,100 tokens, roughly 1¢.

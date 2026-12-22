@@ -6,14 +6,25 @@
 //!   dictate.py  loads the Whisper speech model meanwhile, then waits for the sound
 //!
 //! When you stop, the sound goes to dictate.py and the words come back, usually in under a second.
-//! Nothing is sent over the network, and nothing stays in memory between recordings.
+//! Your voice is never sent over the network.
+//!
+//! Separately, wake.py listens all the time for "Hey Voks" (see `wake_listener()`), unless muted.
 
 use crate::signal;
+use gtk4::gio;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 
 const SCRIPT: &str = include_str!("dictate.py"); // baked into the program, so there's no extra file to install
+const WAKE_SCRIPT: &str = include_str!("wake.py");
+/// Shell lines both scripts start with. `$1` is the package; they leave `$offline` and `$with` for `uv run`.
+/// Try what's already on disk first (fast, and works without internet); fetch only if that fails.
+const FIND_WHISPER: &str = r#"with="--no-project --python 3.12 --with $1"
+    uv run --offline $with python -c "import faster_whisper" 2>/dev/null </dev/null && offline=--offline
+"#;
 const PACKAGE: &str = "faster-whisper==1.2.1";
 const MAX_SECS: &str = "600"; // the microphone is never left on longer than this, whatever goes wrong
 
@@ -83,12 +94,9 @@ impl Recording {
 
 /// Start dictate.py. `uv` gives it the packages it needs without installing anything by hand.
 fn start_writer() -> Result<Child, String> {
-    // Try what's already on disk first (fast, and works without internet); fetch only if that fails.
-    let shell = r#"with="--no-project --python 3.12 --with $1"
-        uv run --offline $with python -c "import faster_whisper" 2>/dev/null && offline=--offline
-        exec uv run $offline $with python -c "$2""#;
+    let shell = format!(r#"{FIND_WHISPER} exec uv run $offline $with python -c "$2""#);
     Command::new("sh")
-        .args(["-c", shell, "sh", PACKAGE, SCRIPT])
+        .args(["-c", &shell, "sh", PACKAGE, SCRIPT])
         .env_remove("LD_PRELOAD")
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -96,6 +104,38 @@ fn start_writer() -> Result<Child, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|problem| format!("could not start the speech program: {problem}"))
+}
+
+/// Start listening for "Hey Voks" in the background. Its output is one event per line (see wake.py).
+/// It stops by itself when this program ends or the off switch appears.
+pub fn wake_listener() -> Result<gio::Subprocess, gtk4::glib::Error> {
+    let shell = format!(
+        r#"{FIND_WHISPER} pw-record --rate 16000 --channels 1 --format s16 --raw - |
+           uv run $offline $with python -c "$2" "$3" "$4""#
+    );
+    let me = std::process::id().to_string();
+    let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::STDOUT_PIPE);
+    launcher.unsetenv("LD_PRELOAD");
+    launcher.set_cwd(std::env::temp_dir());
+    // The Waybar icon looks for the name "voks-wake": this child alone doesn't mean voks is busy.
+    let words = ["sh", "-c", &shell, "voks-wake", PACKAGE, WAKE_SCRIPT, &me].map(OsStr::new);
+    let off_switch = off_switch();
+    launcher.spawn(&[&words[..], &[off_switch.as_os_str()]].concat())
+}
+
+/// While this file exists, nothing listens for "Hey Voks". It's kept across restarts, so off stays off.
+pub fn off_switch() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/voks-mute")
+}
+
+/// Turn listening for "Hey Voks" off, or back on.
+pub fn toggle_mute() -> std::io::Result<()> {
+    let file = off_switch();
+    if file.exists() {
+        return std::fs::remove_file(file);
+    }
+    std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+    std::fs::write(file, "")
 }
 
 /// Ask the recorder to end (SIGTERM, which `timeout` passes on to pw-record) and wait until it has.
@@ -119,6 +159,13 @@ pub fn enough_words(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_when_it_is_called() {
+        // The rules live in wake.py, with their own checks; this makes `cargo test` run them.
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/wake.py");
+        assert!(Command::new("python3").args([script, "--check"]).status().unwrap().success());
+    }
 
     #[test]
     fn short_text_is_not_sent() {
